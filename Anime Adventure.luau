@@ -4770,6 +4770,8 @@ local defaults = {
 	arenaBucketUse = "Survival Only",
 	arenaTeacupUse = "Survival + Fights",
 	arenaBoostMinFloor = 0,
+	arenaSurvivalTeam = false,
+	arenaTeamWait = 60,
 	autoDailyChallenge = false,
 	challengeMode = "Solo",
 	dailyTry = {},
@@ -4959,6 +4961,7 @@ hub.kai = {
 	equipFails = {},
 	rollFails = {},
 	sssSent = {},
+	sssBaseline = false,
 	caps = {},
 	specificForm = nil,
 	specificBroken = false,
@@ -5024,8 +5027,9 @@ function hub.kai.read()
 		end
 	end
 	cfg.pathPct = math.clamp(math.floor(tonumber(map.placeatpath) or 95), 1, 100)
-	cfg.webhook = type(map.webhook) == "string" and map.webhook or ""
-	cfg.ping = type(map.webhookping) == "string" and map.webhookping or ""
+	cfg.webhook = type(map.webhook) == "string" and (string.gsub(map.webhook, "%s", "")) or ""
+	cfg.pingId = string.match(type(map.webhookping) == "string" and map.webhookping or "", "%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d+") or ""
+	cfg.ping = cfg.pingId ~= "" and ("<@" .. cfg.pingId .. ">") or ""
 	cfg.sellSummons = map.autosellsummons ~= false
 	cfg.whiteScreen = kai.truthy(map.whitescreen)
 	cfg.daily = kai.truthy(map.dailychallenge)
@@ -5123,7 +5127,7 @@ function hub.kai.baseline()
 	s.charmSellTiers = charmTiers
 	s.charmSell = #charmTiers > 0
 	s.webhookUrl = cfg.webhook or ""
-	s.webhookPing = cfg.ping or ""
+	s.webhookPing = cfg.pingId or ""
 	local profile = {}
 	for slot = 1, 6 do
 		profile[tostring(slot)] = { place = false, max = 6, upgradeTo = 15, priority = slot, pathPct = cfg.pathPct or 95 }
@@ -17368,7 +17372,7 @@ end
 hub.partyNet = { URL = "https://api.imademorder.com/v1/party", beats = {}, okAt = -math.huge, offUntil = 0, GAP = 3 }
 
 function hub.partyNet.relevant()
-	return LocalPlayer:GetAttribute("PartyId") ~= nil or hub.party.rotateOn() or tostring(hub.settings.partyLastLeader or "") ~= "" or tostring(hub.settings.partyLeadRoster or "") ~= "" or hub.settings.partyAutoAccept == true or (hub.settings.partyAutoInvite == true and tostring(hub.settings.partyNames or "") ~= "")
+	return LocalPlayer:GetAttribute("PartyId") ~= nil or hub.party.rotateOn() or tostring(hub.settings.partyLastLeader or "") ~= "" or tostring(hub.settings.partyLeadRoster or "") ~= "" or hub.settings.partyAutoAccept == true or (hub.settings.partyAutoInvite == true and tostring(hub.settings.partyNames or "") ~= "") or (hub.arena ~= nil and hub.arena.teamOn ~= nil and hub.arena.teamOn())
 end
 
 function hub.partyNet.healthy()
@@ -17398,7 +17402,7 @@ function hub.partyNet.send()
 	local leader = tostring(hub.settings.partyLastLeader or "")
 	local encoded = nil
 	pcall(function()
-		encoded = HttpService:JSONEncode({ key = key, uid = LocalPlayer.UserId, name = LocalPlayer.Name, job = game.JobId, place = game.PlaceId, leader = leader, lead = hub.party.beatLead(), ps = hub.party.privateId(), roster = roster, portals = hub.party.rotateOn() and hub.party.portalCount() or nil })
+		encoded = HttpService:JSONEncode({ key = key, uid = LocalPlayer.UserId, name = LocalPlayer.Name, job = game.JobId, place = game.PlaceId, leader = leader, lead = hub.party.beatLead(), ps = hub.party.privateId(), roster = roster, portals = hub.party.rotateOn() and hub.party.portalCount() or (hub.arena and hub.arena.teamOn and hub.arena.teamOn() and hub.arena.teamKeys()) or nil })
 	end)
 	if not encoded then
 		return
@@ -17502,7 +17506,7 @@ function hub.party.beatTick()
 			end
 			party.beatFolder = true
 		end
-		writefile(party.beatPath(LocalPlayer.Name), HttpService:JSONEncode({ job = game.JobId, place = game.PlaceId, at = party.now(), portals = party.rotateOn() and party.portalCount() or nil, leader = tostring(hub.settings.partyLastLeader or ""), lead = party.beatLead(), ps = party.privateId() }))
+		writefile(party.beatPath(LocalPlayer.Name), HttpService:JSONEncode({ job = game.JobId, place = game.PlaceId, at = party.now(), portals = party.rotateOn() and party.portalCount() or nil, skeys = hub.arena and hub.arena.teamOn and hub.arena.teamOn() and hub.arena.teamKeys() or nil, leader = tostring(hub.settings.partyLastLeader or ""), lead = party.beatLead(), ps = party.privateId() }))
 	end)
 end
 
@@ -25717,6 +25721,12 @@ function hub.arena.target()
 	local mode = hub.settings.arenaMode or "Climb"
 	local why = nil
 	if mode == "Survival" then
+		local teamRole = info.survival and a.teamPlan(info) or nil
+		if teamRole == "host" then
+			return info.floor, "survival", "Survival team: my turn to host", false
+		elseif teamRole == "join" then
+			return info.floor, "survival", "Survival team: joining @" .. tostring(a.teamHost), false
+		end
 		if info.survival and (tonumber(info.keys) or 0) > 0 then
 			return info.floor, "survival", "Survival", false
 		end
@@ -25942,6 +25952,155 @@ function hub.arena.joinedRoom()
 	return nil
 end
 
+function hub.arena.lobbyFetch()
+	LPH_ATTRIBUTES(VM(NONE))
+	local a = hub.arena
+	if a.lobbyBusy or os.clock() < (a.nextLobbyList or 0) then
+		return
+	end
+	a.nextLobbyList = os.clock() + 4
+	a.lobbyBusy = true
+	task.spawn(function()
+		local ok, list = pcall(invoke, "get_survival_lobbies")
+		a.lobbyList = ok and type(list) == "table" and list or {}
+		a.lobbyListAt = os.clock()
+		a.lobbyBusy = false
+	end)
+end
+
+function hub.arena.teamOn()
+	LPH_ATTRIBUTES(VM(NONE))
+	return hub.settings.arenaSurvivalTeam == true and hub.settings.arenaOn == true and hub.settings.arenaMode == "Survival" and #hub.party.pickedList() > 0
+end
+
+function hub.arena.teamKeys()
+	LPH_ATTRIBUTES(VM(NONE))
+	local a = hub.arena
+	if os.clock() - (a.teamKeysAt or -100) > 5 then
+		a.teamKeysAt = os.clock()
+		local info = a.info()
+		a.teamKeysValue = info and info.survival and tonumber(info.keys) or nil
+	end
+	return a.teamKeysValue
+end
+
+function hub.arena.teamMates()
+	LPH_ATTRIBUTES(VM(NONE))
+	local list = {}
+	for _, name in ipairs(hub.party.pickedList()) do
+		local beat = hub.party.alive(name)
+		local keys = beat and tonumber(beat.skeys or beat.portals)
+		if keys then
+			table.insert(list, { name = name, keys = keys, beat = beat })
+		end
+	end
+	return list
+end
+
+function hub.arena.teamPlan(info)
+	LPH_ATTRIBUTES(VM(NONE))
+	local a = hub.arena
+	a.teamRole = nil
+	a.teamHost = nil
+	if not a.teamOn() or os.clock() < (a.teamGiveUpUntil or 0) then
+		return nil
+	end
+	local list = a.teamMates()
+	table.insert(list, { name = LocalPlayer.Name, keys = tonumber(info and info.keys) or 0 })
+	table.sort(list, function(x, y)
+		return string.lower(x.name) < string.lower(y.name)
+	end)
+	a.teamList = list
+	for _, entry in ipairs(list) do
+		if entry.keys > 0 then
+			a.teamHost = entry.name
+			a.teamRole = string.lower(entry.name) == string.lower(LocalPlayer.Name) and "host" or "join"
+			return a.teamRole
+		end
+	end
+	return nil
+end
+
+function hub.arena.teamReady(room)
+	LPH_ATTRIBUTES(VM(NONE))
+	local a = hub.arena
+	local players = room:FindFirstChild("Players")
+	local inRoom = {}
+	for _, child in ipairs(players and players:GetChildren() or {}) do
+		if child:IsA("ObjectValue") and child.Value then
+			inRoom[string.lower(child.Value.Name)] = true
+		end
+	end
+	local want, have = 0, 0
+	for _, mate in ipairs(a.teamMates()) do
+		want += 1
+		if inRoom[string.lower(mate.name)] then
+			have += 1
+		end
+	end
+	want = math.min(want, 3)
+	if a.teamRoomName ~= room.Name then
+		a.teamRoomName = room.Name
+		a.teamRoomSince = os.clock()
+	end
+	local limit = math.clamp(math.floor(tonumber(hub.settings.arenaTeamWait) or 60), 10, 300)
+	local waited = os.clock() - (a.teamRoomSince or os.clock())
+	if have >= want or waited >= limit then
+		return true
+	end
+	a.say(string.format("Heaven's Stadium: Survival team host, waiting for teammates %d/%d (start in %ds)", have, want, math.max(0, math.floor(limit - waited))))
+	return false
+end
+
+function hub.arena.teamJoinTick()
+	LPH_ATTRIBUTES(VM(NONE))
+	local a = hub.arena
+	local host = tostring(a.teamHost or "")
+	local hostKey = string.lower(host)
+	if a.teamJoinFor ~= hostKey then
+		a.teamJoinFor = hostKey
+		a.teamJoinSince = os.clock()
+	end
+	local target = nil
+	local root = workspace:FindFirstChild("_PORTALS")
+	local folder = root and root:FindFirstChild("Lobbies")
+	for _, lobby in ipairs(folder and folder:GetChildren() or {}) do
+		local owner = lobby:FindFirstChild("Owner")
+		local level = lobby:FindFirstChild("Level")
+		if owner and owner.Value and string.lower(owner.Value.Name) == hostKey and level and string.find(tostring(level.Value), "^heavens_arena") then
+			target = lobby.Name
+			break
+		end
+	end
+	if not target then
+		a.lobbyFetch()
+		for _, lobby in ipairs(a.lobbyList or {}) do
+			if type(lobby) == "table" and type(lobby.id) == "string" and string.lower(tostring(lobby.host_name or "")) == hostKey and not lobby.kicked then
+				target = lobby.id
+				break
+			end
+		end
+	end
+	if target then
+		if os.clock() >= (a.nextJoin or 0) then
+			a.nextJoin = os.clock() + 5
+			task.spawn(function()
+				pcall(invoke, "request_join_lobby", target)
+			end)
+		end
+		a.say("Heaven's Stadium: joining teammate @" .. host .. "'s Survival team")
+		return
+	end
+	local waited = os.clock() - (a.teamJoinSince or os.clock())
+	if waited > 150 then
+		a.teamGiveUpUntil = os.clock() + 300
+		a.teamJoinFor = nil
+		a.say("Heaven's Stadium: @" .. host .. " did not open Survival in time, playing on my own for 5 min")
+		return
+	end
+	a.say(string.format("Heaven's Stadium: waiting for teammate @%s to open Survival (%ds)", host, math.floor(waited)))
+end
+
 function hub.arena.joinTick(info)
 	LPH_ATTRIBUTES(VM(NONE))
 	local a = hub.arena
@@ -25955,16 +26114,7 @@ function hub.arena.joinTick(info)
 		a.lobbyList = nil
 	end
 	a.joinSince = a.joinSince or os.clock()
-	if not a.lobbyBusy and os.clock() >= (a.nextLobbyList or 0) then
-		a.nextLobbyList = os.clock() + 4
-		a.lobbyBusy = true
-		task.spawn(function()
-			local list = invoke("get_survival_lobbies")
-			a.lobbyList = type(list) == "table" and list or {}
-			a.lobbyListAt = os.clock()
-			a.lobbyBusy = false
-		end)
-	end
+	a.lobbyFetch()
 	local best = nil
 	for _, lobby in ipairs(a.lobbyList or {}) do
 		if type(lobby) == "table" and type(lobby.id) == "string" and lobby.host ~= LocalPlayer.UserId and not lobby.kicked and not a.joinSkip[lobby.id] then
@@ -26094,13 +26244,20 @@ function hub.arena.lobbyTick()
 	end
 	a.joinedName = nil
 	local room = a.room()
-	if not room and mode == "survival" and not healFirst and a.joinTick(a.info()) then
+	if not room and mode == "survival" and a.teamRole == "join" then
+		a.teamJoinTick()
+		return
+	end
+	if not room and mode == "survival" and not healFirst and a.teamRole ~= "host" and a.joinTick(a.info()) then
 		return
 	end
 	if room then
 		local teleporting = room:FindFirstChild("Teleporting")
 		if teleporting and teleporting.Value then
 			a.say("Heaven's Stadium: teleporting to " .. label)
+			return
+		end
+		if mode == "survival" and a.teamRole == "host" and not a.teamReady(room) then
 			return
 		end
 		if os.clock() >= a.nextStart then
@@ -32378,7 +32535,35 @@ end
 function hub.kai.pct(unit, stat)
 	LPH_ATTRIBUTES(VM(NONE))
 	local value = type(unit) == "table" and type(unit.trait_stats) == "table" and tonumber(unit.trait_stats[stat])
-	return value and string.format("%.1f%%", value * 100) or "?"
+	return value and string.format("%+.1f%%", (value - 1) * 100) or "?"
+end
+
+function hub.kai.worthLine(unit)
+	LPH_ATTRIBUTES(VM(NONE))
+	local kai = hub.kai
+	if kai.odds == nil then
+		local ok, data = pcall(function()
+			return require(ReplicatedStorage.src.Data:FindFirstChild("StatRerollOdds", true))
+		end)
+		kai.odds = ok and type(data) == "table" and data or false
+	end
+	local luck = type(unit) == "table" and tonumber(unit.stat_luck) or nil
+	if not luck then
+		return nil
+	end
+	local parts = { string.format("Worthiness: %d%%", math.floor(luck)) }
+	local odds = kai.odds
+	if odds then
+		local sOdds = type(odds.S_OR_BETTER) == "table" and tonumber(odds.S_OR_BETTER[math.clamp(math.floor(luck), 0, 100) + 1])
+		local sssOdds = tonumber(odds.SSS)
+		if sOdds then
+			table.insert(parts, "S- or better: " .. string.format(sOdds >= 1 and "%.3f%%" or "%.4f%%", sOdds))
+		end
+		if sssOdds then
+			table.insert(parts, "SSS: " .. string.format(sssOdds >= 1 and "%.3f%%" or "%.4f%%", sssOdds))
+		end
+	end
+	return table.concat(parts, "\n")
 end
 
 function hub.kai.statLines(unit)
@@ -32386,7 +32571,12 @@ function hub.kai.statLines(unit)
 	local lines = {}
 	for _, stat in ipairs(hub.kai.stats) do
 		local rank = tostring(hub.kai.rankOf(unit, stat) or "?")
-		table.insert(lines, string.format("%s: %s (%s)%s", hub.kai.statNames[stat], rank, hub.kai.pct(unit, stat), rank == "SSS" and "  \u{2B50}" or ""))
+		table.insert(lines, string.format("%s: %s %s%s", hub.kai.statNames[stat], hub.kai.pct(unit, stat), rank, rank == "SSS" and "  \u{2B50}" or ""))
+	end
+	local worth = hub.kai.worthLine(unit)
+	if worth then
+		table.insert(lines, "")
+		table.insert(lines, worth)
 	end
 	return table.concat(lines, "\n")
 end
@@ -32545,6 +32735,34 @@ function hub.kai.equip(uuid, slot)
 	return false
 end
 
+function hub.kai.sssKey(uuid, unit)
+	LPH_ATTRIBUTES(VM(NONE))
+	local key = tostring(uuid)
+	for _, stat in ipairs(hub.kai.stats) do
+		key = key .. "|" .. tostring(type(unit) == "table" and type(unit.trait_stats) == "table" and unit.trait_stats[stat])
+	end
+	return key
+end
+
+function hub.kai.sssScan(owned)
+	LPH_ATTRIBUTES(VM(NONE))
+	local kai = hub.kai
+	if not hub.unitCare.traitCore() then
+		return
+	end
+	local first = not kai.sssBaseline
+	kai.sssBaseline = true
+	for uuid, unit in pairs(owned) do
+		if kai.isTarget(unit) and type(unit.trait_stats) == "table" and kai.hasSss(unit) then
+			if first then
+				kai.sssSent[kai.sssKey(uuid, unit)] = true
+			else
+				kai.notifySss(uuid, unit)
+			end
+		end
+	end
+end
+
 function hub.kai.notifySss(uuid, unit)
 	local kai = hub.kai
 	local hits = {}
@@ -32556,14 +32774,15 @@ function hub.kai.notifySss(uuid, unit)
 	if #hits == 0 then
 		return
 	end
-	local key = tostring(uuid)
-	for _, stat in ipairs(kai.stats) do
-		key = key .. "|" .. tostring(unit.trait_stats and unit.trait_stats[stat])
-	end
-	if kai.sssSent[key] or not hub.webhook.validUrl(hub.settings.webhookUrl) then
+	local key = kai.sssKey(uuid, unit)
+	if kai.sssSent[key] then
 		return
 	end
 	kai.sssSent[key] = true
+	if not hub.webhook.validUrl(hub.settings.webhookUrl) then
+		kai.sssNote = "SSS found but the Webhook URL is not valid"
+		return
+	end
 	local name = unitName(unit.unit_id)
 	local payload = {
 		content = (kai.cfg.ping ~= "" and kai.cfg.ping or nil),
@@ -32573,8 +32792,10 @@ function hub.kai.notifySss(uuid, unit)
 			color = 15496748,
 		} },
 	}
+	payload.allowed_mentions = { parse = { "users" } }
 	task.spawn(function()
-		pcall(hub.webhook.post, payload)
+		local ok, sent = pcall(hub.webhook.post, payload)
+		kai.sssNote = (ok and sent ~= false) and ("SSS webhook sent for " .. name) or ("SSS webhook failed: " .. tostring(hub.webhook.state or sent))
 	end)
 end
 
@@ -32691,9 +32912,120 @@ function hub.kai.notifyEvolve(fromName, unit)
 			color = near and 15105570 or 15496748,
 		} },
 	}
+	payload.allowed_mentions = { parse = { "users" } }
 	task.spawn(function()
 		pcall(hub.webhook.post, payload)
 	end)
+end
+
+function hub.kai.damageScore(unit)
+	LPH_ATTRIBUTES(VM(NONE))
+	if type(unit) ~= "table" then
+		return 0
+	end
+	local ok, stat = pcall(autoPlay.smart.statAt, unit.unit_id, 999)
+	local score = ok and type(stat) == "table" and tonumber(stat.worth) or 0
+	return score or 0
+end
+
+function hub.kai.statScore(unit)
+	LPH_ATTRIBUTES(VM(NONE))
+	local total = 0
+	for _, stat in ipairs(hub.kai.stats) do
+		total += hub.kai.rankIndex(hub.kai.rankOf(unit, stat))
+	end
+	return total
+end
+
+function hub.kai.sideTeam(owned, team)
+	LPH_ATTRIBUTES(VM(NONE))
+	local kai = hub.kai
+	local skip = {}
+	for _, item in ipairs(team) do
+		skip[item.uuid] = true
+	end
+	local evolved, others = {}, {}
+	for uuid, unit in pairs(owned) do
+		local key = tostring(uuid)
+		if not skip[key] and type(unit) == "table" and (kai.equipFails[key] or 0) < 3 then
+			if kai.isTarget(unit) then
+				if kai.isEvolved(unit) then
+					table.insert(evolved, { uuid = key, unit = unit, score = kai.damageScore(unit), stats = kai.statScore(unit) })
+				end
+			elseif not isFarm(unit.unit_id) then
+				local score = kai.damageScore(unit)
+				if score > 0 then
+					table.insert(others, { uuid = key, unit = unit, score = score })
+				end
+			end
+		end
+	end
+	local function byScore(a, b)
+		if a.score ~= b.score then
+			return a.score > b.score
+		end
+		if (a.stats or 0) ~= (b.stats or 0) then
+			return (a.stats or 0) > (b.stats or 0)
+		end
+		return a.uuid < b.uuid
+	end
+	table.sort(evolved, byScore)
+	table.sort(others, byScore)
+	local side, used, types = {}, {}, {}
+	local function take(list, distinct)
+		for _, item in ipairs(list) do
+			if #side < 3 and not used[item.uuid] and (not distinct or not types[item.unit.unit_id]) then
+				used[item.uuid] = true
+				types[item.unit.unit_id] = true
+				table.insert(side, item)
+			end
+		end
+	end
+	take(evolved, true)
+	take(others, true)
+	take(evolved, false)
+	take(others, false)
+	return side
+end
+
+function hub.kai.sideSlot(side, equipped)
+	LPH_ATTRIBUTES(VM(NONE))
+	local kai = hub.kai
+	local want, have = {}, {}
+	for _, item in ipairs(side) do
+		want[item.uuid] = true
+	end
+	for slot = 4, 6 do
+		local uuid = kai.slotUuid(equipped, slot)
+		if uuid then
+			have[uuid] = slot
+		end
+	end
+	for _, item in ipairs(side) do
+		if not have[item.uuid] then
+			for slot = 4, 6 do
+				local uuid = kai.slotUuid(equipped, slot)
+				if not uuid or not want[uuid] then
+					return slot, item
+				end
+			end
+		end
+	end
+	return nil
+end
+
+function hub.kai.distinctNeed(team)
+	LPH_ATTRIBUTES(VM(NONE))
+	local kai = hub.kai
+	local types, count = {}, 0
+	for _, item in ipairs(team) do
+		local base = kai.baseOf(item.unit)
+		if not types[base] then
+			types[base] = true
+			count += 1
+		end
+	end
+	return count, math.min(3, math.max(1, #(kai.cfg.units or kai.defaultUnits)))
 end
 
 function hub.kai.statsKey(unit)
@@ -32759,6 +33091,10 @@ function hub.kai.rollOnce(target, cubesAll, cubesOne)
 				done = hub.unitCare.itemCount("reroll_stat_specific") < cubesOne or kai.statsKey(now) ~= before
 			end
 			if done then
+				local settleAt = os.clock() + 3
+				while os.clock() < settleAt and kai.statsKey(hub.unitCare.owned()[uuid]) == before do
+					task.wait(0.3)
+				end
 				kai.specificForm = index
 				kai.rolls += 1
 				return true
@@ -32780,6 +33116,10 @@ function hub.kai.rollOnce(target, cubesAll, cubesOne)
 		task.wait(0.3)
 		local now = hub.unitCare.owned()[uuid]
 		if hub.unitCare.itemCount("reroll_stat_all") < cubesAll or kai.statsKey(now) ~= before then
+			local settleAt = os.clock() + 3
+			while os.clock() < settleAt and kai.statsKey(hub.unitCare.owned()[uuid]) == before do
+				task.wait(0.3)
+			end
 			kai.rolls += 1
 			return true
 		end
@@ -32878,6 +33218,7 @@ function hub.kai.work()
 	local equipped = lobbyPlan.equipped() or {}
 	local pearls = eventTeam.pearls()
 	local evolveNote = nil
+	pcall(kai.sssScan, owned)
 	for uuid, unit in pairs(owned) do
 		local key = tostring(uuid)
 		if kai.isTarget(unit) and not kai.isEvolved(unit) and (kai.fails[key] or 0) < 3 then
@@ -32959,7 +33300,17 @@ function hub.kai.work()
 			return true
 		end
 	end
-	if #team >= 3 then
+	local side = kai.sideTeam(owned, team)
+	local sideIndex, sideItem = kai.sideSlot(side, equipped)
+	if sideIndex and sideItem then
+		kai.setState("Putting " .. unitName(sideItem.unit.unit_id) .. " in slot " .. sideIndex .. (kai.isEvolved(sideItem.unit) and " (evolved)" or " (top damage)"))
+		if not kai.equip(sideItem.uuid, sideIndex) then
+			kai.equipFails[sideItem.uuid] = (kai.equipFails[sideItem.uuid] or 0) + 1
+		end
+		return true
+	end
+	local distinct, needTypes = kai.distinctNeed(team)
+	if distinct >= needTypes then
 		kai.summoning = false
 		kai.afterEvolve = false
 	elseif not evolveNote then
@@ -32982,7 +33333,9 @@ function hub.kai.work()
 			table.insert(parts, string.format("%s %s/%s", unitName(item.unit.unit_id), hub.webhook.comma(item.kills), hub.webhook.comma((kai.killNeed(item.unit)))))
 		end
 		local paused = os.clock() < kai.summonPauseUntil and kai.pauseNote and (" | " .. kai.pauseNote) or ""
-		kai.setState("Farming kills: " .. table.concat(parts, ", ") .. (evolveNote and (" | " .. evolveNote) or "") .. paused)
+		local dupe = distinct < needTypes and string.format(" | %d/%d different, summon again at %s Pearls", distinct, needTypes, hub.webhook.comma(kai.cfg.farmTo)) or ""
+		local sss = kai.sssNote and (" | " .. kai.sssNote) or ""
+		kai.setState("Farming kills: " .. table.concat(parts, ", ") .. (evolveNote and (" | " .. evolveNote) or "") .. dupe .. paused .. sss)
 	elseif evolveNote then
 		kai.setState("Farming Pearls: " .. evolveNote)
 	else
@@ -33934,7 +34287,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "8594e826bfeca37a6ecf0b77629435478b48268b7e440e5c",
-		VERSION = "v475",
+		VERSION = "v478",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -36972,6 +37325,30 @@ local function buildUi()
 				setFlag("arenaSurvivalJoin", value == true)
 				hub.arena.joinGiveUpUntil = 0
 				hub.arena.joinSince = nil
+			end
+		end,
+	})
+	ui.arenaLeft:Toggle({
+		Name = "Survival Team: Take Turns Hosting (Party Members)",
+		Default = hub.settings.arenaSurvivalTeam == true,
+		Callback = function(value)
+			if not ui.suppress then
+				setFlag("arenaSurvivalTeam", value == true)
+				hub.arena.teamGiveUpUntil = 0
+				hub.arena.teamJoinFor = nil
+			end
+		end,
+	})
+	ui.arenaLeft:Slider({
+		Name = "Survival Host Waits For Team (sec)",
+		Minimum = 10,
+		Maximum = 300,
+		Default = math.clamp(math.floor(tonumber(hub.settings.arenaTeamWait) or 60), 10, 300),
+		DisplayMethod = "Value",
+		Precision = 0,
+		Callback = function(value)
+			if not ui.suppress then
+				setFlag("arenaTeamWait", math.clamp(math.floor(tonumber(value) or 60), 10, 300))
 			end
 		end,
 	})
