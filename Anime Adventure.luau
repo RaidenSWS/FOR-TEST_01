@@ -4743,8 +4743,10 @@ local defaults = {
 	arenaCharms = false,
 	arenaBuyDefense = false,
 	arenaDefenseOrder = {},
-	arenaPlaceDefense = false,
+	arenaPlaceDefense = true,
 	arenaWallMode = "Longer Path",
+	arenaWallAll = true,
+	arenaOwnTraining = true,
 	arenaWallRepair = false,
 	arenaWallRepairAt = 70,
 	arenaWallRebuild = false,
@@ -4846,6 +4848,8 @@ local defaults = {
 	autoPlayProfiles = {},
 	sharedModes = false,
 	autoPlayAnchors = {},
+	unitSpots = {},
+	autoPlayStyle = "",
 	farmAreaSpots = {},
 	mapShapes = {},
 	mapPickKey = "",
@@ -5470,7 +5474,7 @@ hub.shareConfig = {
 	prefix2 = "OrderHubAA2:",
 	alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
 	skip = { webhookUrl = true, webhookPing = true, webhookSession = true, webhookOn = true, rogueSeen = true, rogueSeenFull = true, rogueKinds = true, rogueEffects = true, rogueFlat = true, mapShapes = true, mapPickKey = true, dungeonHold = true, challengeSeen = true, challengeTry = true, challengeSkip = true, merchantSeen = true, merchantDone = true, customLevel = true, macro = true, playMacro = true, spreadOffDefault = true, buffLoopOnce = true, partyLeadRoster = true, partyWeb = true, partyWebLead = true, partyTurn = true, partyLastLeader = true, partyLeaderParty = true, partyLeaderGone = true, dungeonChestLoot = true, partyWasLead = true, partyLeftBehind = true, partyPickupSkip = true, partySelfUntil = true, mistyOnSaved = true, fpsRobloxCap = true, hideKey = true, killSwapQueue = true, arenaPauseAt = true, arenaResetAt = true },
-	slotDefaults = { place = true, max = 6, upgradeTo = 15, skill = false, skillWave = 1, skillBossOnly = false, placeWave = 1, upgradeWave = 1, spread = "Off", sellWave = 0, target = "Default", sellMax = "Off" },
+	slotDefaults = { place = true, max = 6, placeOrder = 0, upgradeTo = 15, skill = false, skillWave = 1, skillBossOnly = false, placeWave = 1, upgradeWave = 1, spread = "Off", sellWave = 0, target = "Default", sellMax = "Off" },
 }
 
 function hub.shareConfig.encode64(text)
@@ -10850,6 +10854,7 @@ local function slotConfig(slot, mode)
 	config.max = tonumber(config.max) or 6
 	config.upgradeTo = tonumber(config.upgradeTo) or 15
 	config.priority = tonumber(config.priority) or tonumber(slot) or 6
+	config.placeOrder = math.clamp(math.floor(tonumber(config.placeOrder) or 0), 0, 6)
 	if config.skill == nil then
 		config.skill = hub.settings.autoPlaySkill == true
 	end
@@ -10931,6 +10936,54 @@ function autoPlay.copyIndex(model, models)
 		end
 	end
 	return rank
+end
+
+function autoPlay.style()
+	LPH_ATTRIBUTES(VM(NONE))
+	local style = hub.settings.autoPlayStyle
+	if style == "Smart AI" or style == "Priority Order" or style == "Focus On Damage" then
+		return style
+	end
+	return hub.settings.smartPlay == false and "Priority Order" or "Smart AI"
+end
+
+function autoPlay.placeRank(entry)
+	LPH_ATTRIBUTES(VM(NONE))
+	local config = type(entry) == "table" and entry.config or nil
+	local order = tonumber(config and config.placeOrder) or 0
+	if order > 0 then
+		return order
+	end
+	return tonumber(config and config.priority) or 6
+end
+
+function autoPlay.unitSpot(unitId, key)
+	LPH_ATTRIBUTES(VM(NONE))
+	key = key or autoPlay.mapKey
+	local spots = hub.settings.unitSpots
+	if unitId == nil or type(key) ~= "string" or type(spots) ~= "table" or type(spots[key]) ~= "table" then
+		return nil
+	end
+	local spot = spots[key][tostring(unitId)]
+	if type(spot) == "table" and tonumber(spot.x) and tonumber(spot.z) then
+		return Vector3.new(tonumber(spot.x), tonumber(spot.y) or 0, tonumber(spot.z))
+	end
+	return nil
+end
+
+function autoPlay.setUnitSpot(key, unitId, pos)
+	LPH_ATTRIBUTES(VM(NONE))
+	if type(key) ~= "string" or key == "" or unitId == nil then
+		return false
+	end
+	hub.settings.unitSpots = type(hub.settings.unitSpots) == "table" and hub.settings.unitSpots or {}
+	local byMap = type(hub.settings.unitSpots[key]) == "table" and hub.settings.unitSpots[key] or {}
+	byMap[tostring(unitId)] = pos and { x = pos.X, y = pos.Y, z = pos.Z } or nil
+	hub.settings.unitSpots[key] = next(byMap) ~= nil and byMap or nil
+	autoPlay.blocked = {}
+	saveConfig()
+	pcall(hub.minimap.refresh)
+	return true
 end
 
 function autoPlay.slotPathPct(unitId)
@@ -13119,6 +13172,8 @@ function autoPlay.formationRoom(plan, list, occupied, radius, cut, spans, reserv
 	local attack = plan.nextRange or plan.reach
 	local grid = autoPlay.candidateCells(plan.nextKind)
 	local known = {}
+	local sharedWeight = 2
+	local cap = plan.support and 5 or 5 + math.min(#plan.attackers, 4) * sharedWeight
 	local function useful(index)
 		local item = list[index]
 		if reserve and inner > 0 and flat(item.pos, reserve) < inner then
@@ -13131,7 +13186,7 @@ function autoPlay.formationRoom(plan, list, occupied, radius, cut, spans, reserv
 			local value = 1
 			for i = 1, math.min(4, #plan.attackers) do
 				if flat(item.pos, plan.attackers[i]) <= plan.nextBuff then
-					value += 1
+					value += sharedWeight
 				end
 			end
 			return value
@@ -13158,8 +13213,8 @@ function autoPlay.formationRoom(plan, list, occupied, radius, cut, spans, reserv
 							end
 							if known[index] then
 								count += known[index]
-								if count >= 5 then
-									return 5
+								if count >= cap then
+									return cap
 								end
 							end
 						end
@@ -13233,6 +13288,10 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 	local targets = nil
 	local farmOwn = autoPlay.farmSpot()
 	local slotPct = autoPlay.slotPathPct(unitId)
+	local unitSpot = autoPlay.unitSpot(unitId)
+	if unitSpot then
+		guard, spread, cluster, slotPct = false, nil, nil, nil
+	end
 	if slotPct then
 		byPath = true
 	end
@@ -13242,8 +13301,8 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 	local multiLane = autoPlay.activeLaneCount() > 1
 	local autoCenter = anchor ~= nil and area == "unit" and multiLane and not farm and autoPlay.savedAnchor() == nil
 	guard = guard and not farm
-	local crowd = (not guard and not farm and not byPath and autoPlay.ps("followPlayers") == true) and autoPlay.crowdTarget() or nil
-	local ownPlacement = byPath or autoPlay.ps("pathPlace") == true or autoPlay.savedAnchor() ~= nil
+	local crowd = (not guard and not farm and not byPath and not unitSpot and autoPlay.ps("followPlayers") == true) and autoPlay.crowdTarget() or nil
+	local ownPlacement = byPath or unitSpot ~= nil or autoPlay.ps("pathPlace") == true or autoPlay.savedAnchor() ~= nil
 	local mistyAura = (not guard and not farm and not isBuff and not ownPlacement and hub.misty and hub.misty.auraTargets) and hub.misty.auraTargets() or nil
 	local buffAura = (isBuff and not guard and not farm and not ownPlacement and hub.misty and hub.misty.auraTargets) and hub.misty.auraTargets() or nil
 	if buffAura and #buffAura == 0 then
@@ -13263,6 +13322,8 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 		end
 		spread = nil
 		cluster = nil
+	elseif unitSpot then
+		targets = { unitSpot }
 	elseif mistyAura then
 		targets = mistyAura
 		spread = nil
@@ -13299,7 +13360,7 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 		end
 	end
 	local seatOffset = autoPlay.seatOffset()
-	local seatTargets = autoPlay.shiftPoints(targets, seatOffset)
+	local seatTargets = unitSpot and targets or autoPlay.shiftPoints(targets, seatOffset)
 	laneScoreTargets = autoPlay.shiftPoints(laneScoreTargets, seatOffset)
 	local inner, outer = 0, areaRadius(area)
 	if mapAnchor("farm") and not farmOwn then
@@ -13337,7 +13398,10 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 	local searchStart = os.clock()
 	local candidateList = autoPlay.candidates
 	local room = checkPath and flexible and (planSupport or cluster.nextBuff) and autoPlay.formationRoom(cluster, candidateList, occupied, radius, cut, spans, not targets and anchor, inner)
-	local bestDepth = 0
+	local bestSpan = 0
+	local longest = 0
+	local spanFloor = 0.75
+	local alternatives = checkPath and flexible and not isBuff and {} or nil
 	local wantKind = (not allowBoth) and (wantHill and "hill" or "ground") or nil
 	local fullList = wantKind and autoPlay.kindIndex(wantKind) or nil
 	local centers, reachBase = nil, nil
@@ -13481,13 +13545,13 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 							if depth <= 0 then
 								score -= 300000
 							elseif flexible then
-								score += math.min(depth, 1.25) * 12 + math.max(depth - 1.25, 0) * 3 + math.max(depth - 2, 0) * 10
+								score += depth * 14
 								if seekBuff and count > 0 and depth >= 1 and (not outside or flat(candidate.pos, anchor) > outer) then
 									tier = 1
 									if outside then
 										score = depth * 10 - math.min(25, flat(candidate.pos, anchor) - outer)
 									end
-									score += math.min(count, 4) * 6
+									score += math.min(count, 4) * 10
 								end
 							else
 								score += depth * (targets and 4 or 13)
@@ -13500,9 +13564,9 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 						if seedTeam and outside and available > 0 then
 							score = -flat(candidate.pos, anchor)
 						end
-						score += available * (planSupport and 6 or 4)
+						score += available * (planSupport and 20 or 4 * math.min(1, depth / 1.65))
 						if seedTeam then
-							score += depth * 8
+							score += math.min(depth, 1) * 4
 							if available > 0 and (not joinTeam or fit > 0) then
 								tier = 1
 							end
@@ -13534,12 +13598,29 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 					end
 					score -= nearestAura * (seedTeam and 2 or joinTeam and 4 or 40)
 				end
+				if alternatives and depth > 0 and (not outside or tier == 1) then
+					local length = spans[index]
+					longest = math.max(longest, length)
+					local alt = alternatives[count]
+					if not alt then
+						alt = {}
+						alternatives[count] = alt
+					end
+					local longer = not alt.index or length > alt.length
+					if length == alt.length then
+						longer = score > alt.score or (score == alt.score and autoPlay.beforeSpot(candidate.pos, candidateList[alt.index].pos))
+					end
+					if longer then
+						alt.index, alt.length, alt.score = index, length, score
+					end
+				end
 				local wins = not bestScore or tier > bestTier or (tier == bestTier and score > bestScore)
 				if not wins and smart and tier == bestTier and score == bestScore then
 					wins = autoPlay.beforeSpot(candidate.pos, candidateList[bestIndex].pos)
 				end
 				if wins then
-					bestIndex, bestScore, bestTier, bestCount, bestDepth = index, score, tier, count, depth
+					bestIndex, bestScore, bestTier, bestCount = index, score, tier, count
+					bestSpan = spans and spans[index] or 0
 				end
 			end
 		end
@@ -13547,6 +13628,15 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 	if bestIndex and bestScore > -40000 and not (seedTeam and not joinTeam and bestTier < 1 and reach and reach < 70) then
 		break
 	end
+	end
+	if alternatives and bestSpan < longest * spanFloor then
+		for count = #cluster.allies, bestCount > 0 and 1 or 0, -1 do
+			local alt = alternatives[count]
+			if alt and alt.length >= longest * spanFloor then
+				bestIndex, bestCount, bestSpan = alt.index, count, alt.length
+				break
+			end
+		end
 	end
 	autoPlay.searchTime = os.clock() - searchStart
 	local chosen = bestIndex and candidateList[bestIndex] or nil
@@ -13558,7 +13648,7 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 		if seedTeam then
 			text = "support first, planning room for attackers"
 		elseif seekBuff and checkPath then
-			text ..= string.format(" | path span %.1f", bestDepth * pathReach)
+			text ..= string.format(" | path span %.1f", bestSpan)
 		end
 		autoPlay.formationNote = unitName(unitId) .. " | " .. text
 	end
@@ -18648,6 +18738,39 @@ function autoPlay.smart.danger()
 	return s.dangerOn
 end
 
+function autoPlay.placeList(entries)
+	LPH_ATTRIBUTES(VM(NONE))
+	local damageFirst = autoPlay.style() == "Focus On Damage"
+	local list = table.clone(entries)
+	local function group(entry)
+		if entry.focusFarm then
+			return -1
+		end
+		if not damageFirst then
+			return 0
+		end
+		if entry.farm then
+			return 2
+		end
+		if buffLoop.isBuffUnit(entry.unitId) then
+			return 1
+		end
+		return 0
+	end
+	table.sort(list, function(a, b)
+		local groupA, groupB = group(a), group(b)
+		if groupA ~= groupB then
+			return groupA < groupB
+		end
+		local rankA, rankB = autoPlay.placeRank(a), autoPlay.placeRank(b)
+		if rankA ~= rankB then
+			return rankA < rankB
+		end
+		return a.slot < b.slot
+	end)
+	return list
+end
+
 function autoPlay.smart.pick(entries, ctx)
 	LPH_ATTRIBUTES(VM(NONE))
 	local s = autoPlay.smart
@@ -18698,7 +18821,7 @@ function autoPlay.smart.pick(entries, ctx)
 				local base = s.statAt(entry.unitId, 0)
 				local farmGain = farm and autoPlay.smart.farmAt(entry.unitId, 0) * autoPlay.farmPlan.mult(entry, nil) or nil
 				local gain = (base.known and not support) and base.worth * mult * (#entry.models == 0 and 1.5 or 1) or nil
-				add({ kind = "place", entry = entry, cost = entry.cost }, priority, gain, farmGain, support)
+				add({ kind = "place", entry = entry, cost = entry.cost }, autoPlay.placeRank(entry), gain, farmGain, support)
 			end
 		end
 		if ctx.upgrade and not autoPlay.upgradeLocked(entry.config) and not skipFarm then
@@ -19157,8 +19280,10 @@ local function nextAction()
 			if entry.farm and entry.slot < 100 then
 				entry.config = table.clone(entry.config)
 				entry.config.priority = 0
+				entry.config.placeOrder = 0
 				entry.config.upgradeTo = 99
 				entry.config.upgradeWave = 1
+				entry.focusFarm = true
 			end
 		end
 	end
@@ -19274,7 +19399,7 @@ local function nextAction()
 	local lastWave = autoPlay.farmPlan.lastWave()
 	local laneWait = autoPlay.laneWait()
 	autoPlay.laneWaiting = false
-	local placeOrder = entries
+	local placeOrder = autoPlay.placeList(entries)
 	local okOrder, arenaOrder = pcall(hub.arena.placeOrder, entries)
 	if okOrder and arenaOrder then
 		placeOrder = arenaOrder
@@ -19287,9 +19412,9 @@ local function nextAction()
 	end
 	autoPlay.smartOn = false
 	local okArena, inArena = pcall(function()
-		return workspace:FindFirstChild("_arena") ~= nil and hub.arena.here() ~= nil
+		return hub.arena.field() ~= nil
 	end)
-	if hub.settings.smartPlay ~= false and not (okArena and inArena) and not (okOrder and arenaOrder) and not holdOthers and not anySellMax and not autoPlay.waveReached("upgradeAllWave") and not autoPlay.griffin.active() then
+	if autoPlay.style() == "Smart AI" and not (okArena and inArena) and not (okOrder and arenaOrder) and not holdOthers and not anySellMax and not autoPlay.waveReached("upgradeAllWave") and not autoPlay.griffin.active() then
 		autoPlay.smartOn = true
 		autoPlay.costMissing = nil
 		local okSmart, smartAction = pcall(autoPlay.smart.pick, entries, { roomy = roomy, lastWave = lastWave, laneWait = laneWait, upgrade = hub.settings.autoPlayUpgrade == true, sequential = hub.settings.sequentialUpgrade ~= false })
@@ -21063,7 +21188,7 @@ local function autoPlayTick()
 	if rushTick and hub.arena.pressureOn then
 		label = "Rush: " .. label
 	end
-	local fastTick = hub.settings.arenaFast ~= false and workspace:FindFirstChild("_arena") ~= nil and hub.arena.here() ~= nil
+	local fastTick = hub.settings.arenaFast ~= false and hub.arena.field() ~= nil
 	if action.cost > 0 and money < action.cost then
 		autoPlay.state = string.format(action.saving and "%s, saving for a spell %d/%d" or "%s, waiting for money %d/%d", label, math.floor(money), math.floor(action.cost))
 		local moneyStep = fastTick and 0.1 or rushTick and 0.2 or 0.5
@@ -21104,8 +21229,9 @@ local function autoPlayTick()
 	end
 	local cluster = nil
 	local isSupport = buffLoop.isBuffUnit(entry.unitId)
-	local smart = hub.settings.smartPlacement ~= false and not autoPlay.slotPathPct(entry.unitId) and not autoPlay.placeWithFarms(entry.unitId)
-	if isSupport and not smart then
+	local ownSpot = autoPlay.unitSpot(entry.unitId) ~= nil
+	local smart = hub.settings.smartPlacement ~= false and not ownSpot and not autoPlay.slotPathPct(entry.unitId) and not autoPlay.placeWithFarms(entry.unitId)
+	if isSupport and not smart and not ownSpot then
 		cluster = {}
 		for _, model in ipairs(unitModels()) do
 			if modelUnitId(model) == entry.unitId and not autoPlay.griffin.isFood(model) then
@@ -21119,10 +21245,10 @@ local function autoPlayTick()
 		end
 	end
 	local spread = nil
-	if not isSupport and autoPlay.spreadOn(slotConfig(entry.slot), entry.unitId) then
+	if not isSupport and not ownSpot and autoPlay.spreadOn(slotConfig(entry.slot), entry.unitId) then
 		spread = autoPlay.spreadPlan(entry)
 	end
-	if not isFarm(entry.unitId) and not autoPlay.slotPathPct(entry.unitId) then
+	if not isFarm(entry.unitId) and not ownSpot and not autoPlay.slotPathPct(entry.unitId) then
 		local okTeam, attackSpots, buffSpots, damage = pcall(autoPlay.teamSpots)
 		if okTeam then
 			if smart and not spread then
@@ -21863,6 +21989,101 @@ function placement.clearFarm()
 	setStatus("Farm area follows the placement area again on this map")
 end
 
+function autoPlay.slotEntry(slot)
+	LPH_ATTRIBUTES(VM(NONE))
+	for _, entry in ipairs(autoPlay.team or {}) do
+		if entry.slot == slot then
+			return entry
+		end
+	end
+	return nil
+end
+
+function autoPlay.spotKey()
+	LPH_ATTRIBUTES(VM(NONE))
+	if select(1, gameState()) then
+		local key = autoPlay.mapKey or currentMapKey()
+		if type(key) == "string" and key ~= "" then
+			return key
+		end
+	end
+	local okKey, key = pcall(hub.minimap.selected)
+	return okKey and type(key) == "string" and key ~= "" and key or nil
+end
+
+function autoPlay.spotText(entry)
+	LPH_ATTRIBUTES(VM(NONE))
+	if not entry then
+		return "Map spot: put a unit in this slot first"
+	end
+	local key = autoPlay.spotKey()
+	if not key then
+		return "Map spot: no map yet (join a level once)"
+	end
+	local shape = hub.minimap.store()[key]
+	local mapName = shape and tostring(shape.name) or "this map"
+	if autoPlay.unitSpot(entry.unitId, key) then
+		return "Map spot: set on " .. mapName
+	end
+	return "Map spot: auto on " .. mapName
+end
+
+function placement.saveUnit(unitId, pos)
+	LPH_ATTRIBUTES(VM(NONE))
+	local key = currentMapKey()
+	if key == "" then
+		setStatus("Could not read this map")
+		return false
+	end
+	autoPlay.setUnitSpot(key, unitId, pos)
+	if autoPlay.mapKey and autoPlay.mapKey ~= key then
+		autoPlay.setUnitSpot(autoPlay.mapKey, unitId, pos)
+	end
+	pcall(autoPlay.scanAround, pos)
+	placement.focusUntil = os.clock() + 6
+	return true
+end
+
+function placement.clearUnit(unitId)
+	LPH_ATTRIBUTES(VM(NONE))
+	local keys = {}
+	local key = autoPlay.spotKey()
+	if key then
+		table.insert(keys, key)
+	end
+	if select(1, gameState()) then
+		local live = currentMapKey()
+		if live ~= "" and live ~= key then
+			table.insert(keys, live)
+		end
+	end
+	if #keys == 0 then
+		setStatus("Pick a map first")
+		return false
+	end
+	for _, each in ipairs(keys) do
+		autoPlay.setUnitSpot(each, unitId, nil)
+	end
+	return true
+end
+
+function placement.startUnitPick(unitId)
+	LPH_ATTRIBUTES(VM(NONE))
+	if not select(1, gameState()) then
+		setStatus("Join a level first, or tap the map in Placement Area > Map with Tap Sets on this slot")
+		return
+	end
+	placement.pickKind = "unit"
+	placement.pickUnit = unitId
+	placement.startPick()
+	if not placement.picking then
+		placement.pickKind = nil
+		placement.pickUnit = nil
+	else
+		setStatus("Pick the spot for " .. unitName(unitId) .. ", then Confirm. Q cancels.")
+	end
+end
+
 function placement.resync()
 	LPH_ATTRIBUTES(VM(NONE))
 	local ok, scanned = pcall(autoPlay.scanAround, mapAnchor("unit"))
@@ -21898,6 +22119,17 @@ function placement.finishPick(pos)
 		end
 		placement.pickGroup = nil
 		placement.pickPath = nil
+		return
+	end
+	if kind == "unit" then
+		local unitId = placement.pickUnit
+		placement.pickUnit = nil
+		if pos and unitId and placement.saveUnit(unitId, pos) then
+			setStatus(unitName(unitId) .. ": map spot saved for this map")
+		elseif not pos then
+			setStatus("Picking the unit spot was cancelled")
+		end
+		pcall(ui.refreshTeam)
 		return
 	end
 	if kind == "farm" then
@@ -22246,6 +22478,21 @@ function hub.minimap.overlay(key, decoded)
 			end
 		end
 	end
+	local spots = type(hub.settings.unitSpots) == "table" and hub.settings.unitSpots[key] or nil
+	if type(spots) == "table" then
+		for unitId, spot in pairs(spots) do
+			if type(spot) == "table" and tonumber(spot.x) and tonumber(spot.z) then
+				local label = "U"
+				for _, entry in ipairs(autoPlay.team or {}) do
+					if tostring(entry.unitId) == unitId and entry.slot <= 6 then
+						label = tostring(entry.slot)
+						break
+					end
+				end
+				table.insert(marks, { tonumber(spot.x), tonumber(spot.z), Text = label, Style = "white" })
+			end
+		end
+	end
 	return { Rings = rings, Marks = marks, Lines = lines }
 end
 
@@ -22315,6 +22562,23 @@ function hub.minimap.tap(x, z)
 		end
 	end
 	local pos = Vector3.new(x, bestY, z)
+	local tapSlot = tonumber(hub.minimap.tapSlot)
+	if tapSlot then
+		local entry = autoPlay.slotEntry(tapSlot)
+		if not entry then
+			setStatus("Put a unit in slot " .. tostring(tapSlot) .. " first")
+			return
+		end
+		if select(1, gameState()) and key == currentMapKey() then
+			placement.saveUnit(entry.unitId, pos)
+		else
+			autoPlay.setUnitSpot(key, entry.unitId, pos)
+		end
+		setStatus(unitName(entry.unitId) .. ": map spot saved for " .. tostring(shape.name))
+		pcall(ui.refreshTeam)
+		hub.minimap.refresh()
+		return
+	end
 	if select(1, gameState()) and key == currentMapKey() then
 		placement.save(pos)
 	else
@@ -25156,6 +25420,21 @@ function hub.arena.here()
 	return data
 end
 
+function hub.arena.field()
+	LPH_ATTRIBUTES(VM(NONE))
+	if not workspace:FindFirstChild("_arena") then
+		return nil
+	end
+	local here = hub.arena.here()
+	if here then
+		return here
+	end
+	local ok, data = pcall(function()
+		return require(ReplicatedStorage.src.Loader).LevelData
+	end)
+	return (ok and type(data) == "table") and data or {}
+end
+
 function hub.arena.stuck()
 	LPH_ATTRIBUTES(VM(NONE))
 	local stuck = hub.settings.arenaStuck
@@ -25221,7 +25500,7 @@ end
 function hub.arena.nearPercent()
 	LPH_ATTRIBUTES(VM(NONE))
 	local a = hub.arena
-	if hub.settings.arenaNearBase == false or not workspace:FindFirstChild("_arena") or not a.here() then
+	if hub.settings.arenaNearBase == false or not a.field() then
 		return nil
 	end
 	local lanes = a.routeLanes()
@@ -25328,7 +25607,7 @@ end
 
 function hub.arena.placeOrder(entries)
 	LPH_ATTRIBUTES(VM(NONE))
-	if hub.settings.arenaDamageFirst == false or not workspace:FindFirstChild("_arena") or not hub.arena.here() then
+	if hub.settings.arenaDamageFirst == false or not hub.arena.field() then
 		return nil
 	end
 	local pressed = hub.arena.pressure()
@@ -26413,6 +26692,9 @@ function hub.arena.entryReady(d)
 	if d.free_wall then
 		return (tonumber(d.count) or 0) > 0
 	end
+	if d.training_free then
+		return d.unit_uuid ~= nil and (tonumber(d.count) or 0) > 0
+	end
 	if not d.unit_uuid or d.placed then
 		return false
 	end
@@ -27047,6 +27329,8 @@ function hub.arena.planWall(core, fighters)
 		return x.gap < y.gap
 	end)
 	local timedOut = false
+	local useAll = hub.settings.arenaWallAll ~= false and a.wallAll == true
+	local spare, spareHit, spareLen, offPath = nil, nil, nil, nil
 	planStart = a.paceUsed or 0
 	for _, spot in ipairs(spots) do
 		local along, gx, gz, wallKey = spot.along, spot.gx, spot.gz, spot.key
@@ -27086,11 +27370,16 @@ function hub.arena.planWall(core, fighters)
 								if better then
 									best, bestHit, bestLen = { wall = true, along = along, gx = gx, gz = gz, key = wallKey }, hitScore, lenScore
 								end
+								if useAll and lenScore >= baseLen and (not spare or lenScore > spareLen or (lenScore == spareLen and hitScore > spareHit)) then
+									spare, spareHit, spareLen = { wall = true, along = along, gx = gx, gz = gz, key = wallKey, spare = true }, hitScore, lenScore
+								end
 							end
 							a.pace()
 							if not hub.alive or (hub.finishedAt and select(2, gameState())) then
 								return nil, "the match ended"
 							end
+						elseif useAll and not offPath then
+							offPath = { wall = true, along = along, gx = gx, gz = gz, key = wallKey, spare = true, offPath = true }
 						end
 					end
 				end
@@ -27098,6 +27387,14 @@ function hub.arena.planWall(core, fighters)
 		end
 	end
 	local fit = math.floor(matched / total * 100)
+	if not best and useAll then
+		best = spare or offPath
+		if spare then
+			bestHit, bestLen = spareHit, spareLen
+		elseif offPath then
+			bestHit, bestLen = base, baseLen
+		end
+	end
 	if not best then
 		if timedOut then
 			return nil, string.format("no better wall in the %d closest spots", tested), timedOut == "count"
@@ -27389,7 +27686,7 @@ function hub.arena.wallCareTick()
 		return
 	end
 	a.nextCare = os.clock() + 0.5
-	if hub.finishedAt or not workspace:FindFirstChild("_arena") or not a.here() then
+	if hub.finishedAt or not a.field() then
 		return
 	end
 	local present, started = gameState()
@@ -27512,17 +27809,17 @@ end
 
 function hub.arena.preUnits()
 	LPH_ATTRIBUTES(VM(NONE))
-	if hub.finishedAt or not workspace:FindFirstChild("_arena") then
+	if hub.finishedAt then
 		return false
 	end
-	return hub.arena.here() ~= nil
+	return hub.arena.field() ~= nil
 end
 
 function hub.arena.holdVote()
 	LPH_ATTRIBUTES(VM(NONE))
 	local a = hub.arena
 	local units = hub.settings.autoPlay and not hub.play and not hub.rec
-	if not (hub.settings.arenaPlaceDefense or units) or not workspace:FindFirstChild("_arena") or not a.here() then
+	if not (hub.settings.arenaPlaceDefense or units) or not a.field() then
 		return false
 	end
 	local key = game.JobId .. ":" .. tostring(hub.round)
@@ -27548,13 +27845,41 @@ function hub.arena.holdVote()
 	return false
 end
 
+function hub.arena.gameAutoTick()
+	LPH_ATTRIBUTES(VM(NONE))
+	local a = hub.arena
+	if hub.settings.arenaOwnTraining == false or hub.settings.autoPlay ~= true or os.clock() < (a.gameAutoAt or 0) then
+		return
+	end
+	a.gameAutoAt = os.clock() + 3
+	local here = a.here()
+	if not (type(here) == "table" and here._heavens_arena_mode == "training") then
+		return
+	end
+	if type(a.autoClient) ~= "table" then
+		local ok, client = pcall(function()
+			return require(ReplicatedStorage.src.Loader).load_client_service(script, "AutoClient")
+		end)
+		if not (ok and type(client) == "table" and type(client.set_paused) == "function") then
+			return
+		end
+		a.autoClient = client
+	end
+	local state = a.autoClient.state
+	if type(state) ~= "table" or state.mode ~= "play" or state.paused == true then
+		return
+	end
+	local ok = pcall(a.autoClient.set_paused, true)
+	a.replayNote = ok and "Training: paused the game's Auto replay so Order Auto Play plays" or "Training: could not pause the game's Auto replay"
+end
+
 function hub.arena.placeTick()
 	LPH_ATTRIBUTES(VM(NONE))
 	local a = hub.arena
 	if not hub.settings.arenaPlaceDefense or a.placeBusy or os.clock() < (a.nextPlace or 0) then
 		return
 	end
-	if not workspace:FindFirstChild("_arena") or not a.here() then
+	if not a.field() then
 		return
 	end
 	local present, started = gameState()
@@ -27659,7 +27984,9 @@ function hub.arena.placeTick()
 				return
 			end
 		end
-		local ready = pre or funnelMode or (autoPlay.placeLeftRound == hub.round and os.clock() - (autoPlay.placeLeftAt or 0) <= 6 and (autoPlay.placeLeft or 1) == 0) or os.clock() - (a.placeSince or 0) > 45
+		local unitsDone = autoPlay.placeLeftRound == hub.round and os.clock() - (autoPlay.placeLeftAt or 0) <= 6 and (autoPlay.placeLeft or 1) == 0
+		local ready = pre or funnelMode or unitsDone or os.clock() - (a.placeSince or 0) > 45
+		a.wallAll = not pre and (unitsDone or hub.settings.autoPlay ~= true or os.clock() - (a.placeSince or os.clock()) > 90)
 		if (#fighters == 0 and not funnelMode) or not ready then
 			a.placeNote = "Walls: waiting until every unit is placed"
 			a.nextPlace = os.clock() + 3
@@ -27709,6 +28036,8 @@ function hub.arena.placeTick()
 				local after = a.routeInRange(fighters)
 				if plan.funnel then
 					a.wallNote = string.format("Walls: placed %d, %s", a.wallCount or 0, tostring(plan.note))
+				elseif plan.spare and not (before and after and after < before * 0.9) then
+					a.wallNote = string.format("Walls: placed %d (Use Every Wall: %s)", a.wallCount or 0, plan.offPath and "no path spot left, placed off the path" or "no longer path, placed where it keeps enemies in range")
 				elseif before and after and after < before * 0.9 then
 					a.wallDrops = (a.wallDrops or 0) + 1
 					if a.wallDrops >= 2 then
@@ -27814,10 +28143,16 @@ function hub.arena.labelText()
 	if hub.settings.arenaCharms and a.charmNote then
 		table.insert(lines, a.charmNote)
 	end
-	if hub.settings.arenaPlaceDefense and a.placeNote and a.here() then
+	if a.replayNote then
+		table.insert(lines, a.replayNote)
+	end
+	if not hub.settings.arenaPlaceDefense and a.field() then
+		table.insert(lines, "Defenses: Place Defenses is off")
+	end
+	if hub.settings.arenaPlaceDefense and a.placeNote and a.field() then
 		table.insert(lines, a.placeNote)
 	end
-	if (hub.settings.arenaWallRepair or hub.settings.arenaWallRebuild) and a.careNote and a.here() then
+	if (hub.settings.arenaWallRepair or hub.settings.arenaWallRebuild) and a.careNote and a.field() then
 		table.insert(lines, a.careNote)
 	end
 	return table.concat(lines, "\n")
@@ -33422,7 +33757,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "8594e826bfeca37a6ecf0b77629435478b48268b7e440e5c",
-		VERSION = "v470",
+		VERSION = "v473",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -36414,6 +36749,16 @@ local function buildUi()
 			hub.arena.state = value and "Waiting for the lobby" or "Off"
 		end,
 	})
+	ui.arenaLeft:Toggle({
+		Name = "Training: Use Order Auto Play (not the game's Auto)",
+		Default = hub.settings.arenaOwnTraining ~= false,
+		Callback = function(value)
+			if ui.suppress then
+				return
+			end
+			setFlag("arenaOwnTraining", value == true)
+		end,
+	})
 	ui.arenaLeft:Dropdown({
 		Name = "Mode",
 		Required = true,
@@ -36670,6 +37015,20 @@ local function buildUi()
 			end
 			setFlag("arenaWallMode", value)
 			hub.arena.funnel = nil
+			hub.arena.wallStop = nil
+			if hub.arena.placeSkip then
+				hub.arena.placeSkip.arena_wall = nil
+			end
+		end,
+	})
+	ui.arenaRight:Toggle({
+		Name = "Use Every Wall (Longer Path)",
+		Default = hub.settings.arenaWallAll ~= false,
+		Callback = function(value)
+			if ui.suppress then
+				return
+			end
+			setFlag("arenaWallAll", value == true)
 			hub.arena.wallStop = nil
 			if hub.arena.placeSkip then
 				hub.arena.placeSkip.arena_wall = nil
@@ -37512,24 +37871,25 @@ local function buildUi()
 			setStatus(value and "Auto Play on" or "Auto Play off")
 		end,
 	})
-	autoPlayLeft:Toggle({
-		Name = "Auto Upgrade",
-		Default = hub.settings.autoPlayUpgrade,
+	ui.styleDropdown = autoPlayLeft:Dropdown({
+		Name = "Play Style",
+		Options = { "Smart AI", "Priority Order", "Focus On Damage" },
+		Default = table.find({ "Smart AI", "Priority Order", "Focus On Damage" }, autoPlay.style()) or 1,
 		Callback = function(value)
-			if not ui.suppress then
-				setFlag("autoPlayUpgrade", value)
+			if ui.suppress then
+				return
 			end
+			local choice = type(value) == "table" and value[1] or value
+			if choice ~= "Smart AI" and choice ~= "Priority Order" and choice ~= "Focus On Damage" then
+				return
+			end
+			hub.settings.smartPlay = choice == "Smart AI"
+			setFlag("autoPlayStyle", choice)
+			autoPlay.smart.saveKey = nil
 		end,
 	})
-	autoPlayLeft:Toggle({
-		Name = "Smart AI Plan",
-		Default = hub.settings.smartPlay ~= false,
-		Callback = function(value)
-			if not ui.suppress then
-				setFlag("smartPlay", value)
-			end
-		end,
-	})
+	autoPlayLeft:Label({ Text = "Smart AI: places every unit, then picks upgrades by damage per cost with your priority. Priority Order: places every unit in Place Order, then upgrades strictly by Upgrade Priority. Focus On Damage: places damage units first, then buffs, then farms, then upgrades by Upgrade Priority." })
+	autoPlayLeft:Header({ Text = "Placement" })
 	autoPlayLeft:Toggle({
 		Name = "Smart Placement (Paths + Buffs)",
 		Default = hub.settings.smartPlacement ~= false,
@@ -37546,6 +37906,26 @@ local function buildUi()
 		Callback = function(value)
 			if not ui.suppress then
 				setFlag("placeAllFirst", value)
+			end
+		end,
+	})
+	autoPlayLeft:Toggle({
+		Name = "Focus Farm",
+		Default = hub.settings.focusFarm == true,
+		Callback = function(value)
+			if not ui.suppress then
+				setFlag("focusFarm", value)
+			end
+		end,
+	})
+	autoPlayLeft:Label({ Text = "Set each unit's Place Order, count and map spot in its slot below (Team). A unit with a map spot is placed as close to that spot as the game allows." })
+	autoPlayLeft:Header({ Text = "Upgrade" })
+	autoPlayLeft:Toggle({
+		Name = "Auto Upgrade",
+		Default = hub.settings.autoPlayUpgrade,
+		Callback = function(value)
+			if not ui.suppress then
+				setFlag("autoPlayUpgrade", value)
 			end
 		end,
 	})
@@ -37567,15 +37947,7 @@ local function buildUi()
 			end
 		end,
 	})
-	autoPlayLeft:Toggle({
-		Name = "Focus Farm",
-		Default = hub.settings.focusFarm == true,
-		Callback = function(value)
-			if not ui.suppress then
-				setFlag("focusFarm", value)
-			end
-		end,
-	})
+	autoPlayLeft:Header({ Text = "Waves" })
 	local waveRuleList = { { "Sell All", "sellAllWave", "sellAllOn", "sellAllModes", "Sell All At Wave" }, { "Sell Farms", "sellFarmWave", "sellFarmOn", "sellFarmModes", "Sell Farms At Wave" }, { "Upgrade All", "upgradeAllWave", "upgradeAllOn", "upgradeAllModes", "Upgrade All From Wave" }, { "Vote To Lose", "voteLoseWave", "voteLoseOn", "voteLoseModes", "Vote To Lose At Wave" } }
 	local waveBody = linkPopup(autoPlayLeft, "Wave Rules", function()
 		local on = {}
@@ -37811,15 +38183,60 @@ local function buildUi()
 				saveCopies()
 			end,
 		})
-		controls.priority = body:Slider({
-			Name = "Priority",
-			Minimum = 1,
+		controls.placeOrder = body:Slider({
+			Name = "Place Order (0 = Upgrade Priority)",
+			Minimum = 0,
 			Maximum = 6,
-			Default = config.priority,
+			Default = config.placeOrder,
 			DisplayMethod = "Value",
 			Precision = 0,
 			Callback = function(value)
-				setValue("priority", math.floor(tonumber(value) or slot))
+				setValue("placeOrder", math.floor(tonumber(value) or 0))
+			end,
+		})
+		controls.spotLabel = body:Label({ Text = "Map spot: auto" })
+		body:Button({
+			Name = "Pick Spot On Map",
+			Callback = function()
+				local entry = autoPlay.slotEntry(slot)
+				if not entry then
+					setStatus("Put a unit in slot " .. tostring(slot) .. " first")
+					return
+				end
+				pcall(function()
+					popup:Close()
+				end)
+				placement.startUnitPick(entry.unitId)
+			end,
+		})
+		body:Button({
+			Name = "Spot Here",
+			Callback = function()
+				local entry = autoPlay.slotEntry(slot)
+				if not entry then
+					setStatus("Put a unit in slot " .. tostring(slot) .. " first")
+					return
+				end
+				local character = LocalPlayer.Character
+				local root = character and character:FindFirstChild("HumanoidRootPart")
+				if not root or not select(1, gameState()) then
+					setStatus("Stand on the map inside a level first, or tap the map in Placement Area > Map")
+					return
+				end
+				if placement.saveUnit(entry.unitId, root.Position - Vector3.new(0, 3, 0)) then
+					setStatus(unitName(entry.unitId) .. ": map spot saved for this map")
+				end
+				pcall(ui.refreshTeam)
+			end,
+		})
+		body:Button({
+			Name = "Clear Spot",
+			Callback = function()
+				local entry = autoPlay.slotEntry(slot)
+				if entry and placement.clearUnit(entry.unitId) then
+					setStatus(unitName(entry.unitId) .. ": map spot cleared, placed automatically again")
+				end
+				pcall(ui.refreshTeam)
 			end,
 		})
 		controls.pathPct = body:Slider({
@@ -37857,6 +38274,17 @@ local function buildUi()
 		})
 
 		body:Header({ Text = "Upgrade" })
+		controls.priority = body:Slider({
+			Name = "Upgrade Priority",
+			Minimum = 1,
+			Maximum = 6,
+			Default = config.priority,
+			DisplayMethod = "Value",
+			Precision = 0,
+			Callback = function(value)
+				setValue("priority", math.floor(tonumber(value) or slot))
+			end,
+		})
 		controls.upgradeTo = body:Slider({
 			Name = "Upgrade To",
 			Minimum = 0,
@@ -38019,6 +38447,7 @@ local function buildUi()
 					pop.controls.showCopyRows()
 					pop.controls.pathPct:UpdateValue(config.pathPct)
 					pop.controls.priority:UpdateValue(config.priority)
+					pop.controls.placeOrder:UpdateValue(config.placeOrder)
 					pop.controls.placeWave:UpdateValue(config.placeWave)
 					pop.controls.upgradeWave:UpdateValue(config.upgradeWave)
 					pop.controls.sellWave:UpdateValue(config.sellWave)
@@ -38114,6 +38543,13 @@ local function buildUi()
 			ui.teamGrid:SetTile(slot, { Title = name, Subtitle = summary, Tag = tag, Dim = entry == nil or not config.place, Viewport = view, Key = artKey, Placeholder = tostring(slot), Prepare = cleanViewport })
 			local pop = ui.slotPopups[slot]
 			pop.popup:SetHeader({ Title = name, Subtitle = "Slot " .. tostring(slot) .. " · " .. summary, Viewport = view, Key = artKey, Placeholder = tostring(slot), Prepare = cleanViewport })
+			local spotText = autoPlay.spotText(entry)
+			if pop.spotText ~= spotText then
+				pop.spotText = spotText
+				pcall(function()
+					pop.controls.spotLabel:UpdateName(spotText)
+				end)
+			end
 			local hybridUnit = entry ~= nil and (unitData(entry.unitId) or {}).hybrid_placement == true
 			if pop.hybridShown ~= hybridUnit then
 				pop.hybridShown = hybridUnit
@@ -38443,6 +38879,15 @@ local function buildUi()
 			end
 		end
 	end
+	mapBody:Dropdown({
+		Name = "Tap Sets",
+		Options = { "Placement Area", "Slot 1 Spot", "Slot 2 Spot", "Slot 3 Spot", "Slot 4 Spot", "Slot 5 Spot", "Slot 6 Spot" },
+		Default = 1,
+		Callback = function(value)
+			local choice = type(value) == "table" and value[1] or value
+			hub.minimap.tapSlot = tonumber(string.match(tostring(choice), "^Slot (%d) Spot$"))
+		end,
+	})
 	table.insert(hub.minimap.views, {
 		api = mapBody:MapView({ Name = "Map", Height = 300, EmptyText = "No maps yet", Callback = hub.minimap.tap }),
 		isOpen = function()
@@ -40568,6 +41013,7 @@ hub.remote.slotSpec = {
 	place = { "bool" },
 	max = { "int", 1, 30 },
 	priority = { "int", 1, 6 },
+	placeOrder = { "int", 0, 6 },
 	upgradeTo = { "int", 0, 15 },
 	pathPct = { "int", 0, 100 },
 	placeWave = { "int", 1, 200 },
@@ -41372,6 +41818,7 @@ spawnThread(function()
 	while hub.alive do
 		pcall(mainTick)
 		pcall(hub.misty.tick)
+		pcall(hub.arena.gameAutoTick)
 		pcall(hub.arena.placeTick)
 		pcall(hub.arena.wallCareTick)
 		pcall(hub.stuck.tick)
