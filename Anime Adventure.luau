@@ -5392,9 +5392,44 @@ local function loadConfig()
 	end
 end
 
+function hub.configWrite()
+	if hub.configBad then
+		local okRaw, raw = pcall(readfile, PATHS.config)
+		if okRaw and type(raw) == "string" then
+			local okData, data = pcall(HttpService.JSONDecode, HttpService, raw)
+			if okData and type(data) == "table" and type(data.settings) == "table" then
+				hub.saveDirty = false
+				if not hub.configHeld then
+					hub.configHeld = true
+					pcall(genv.OrderHubNotify, "Config could not be read at load, so settings are not saved this session and your saved config is kept. Re-execute to load it.", 12)
+				end
+				return true
+			end
+		else
+			local okFile, exists = pcall(isfile, PATHS.config)
+			if not okFile or exists then
+				return false
+			end
+		end
+		hub.configBad = false
+	end
+	ensureFolders()
+	local ok = pcall(function()
+		writefile(PATHS.config, HttpService:JSONEncode({ settings = hub.settings }))
+	end)
+	if ok then
+		hub.saveDirty = false
+	end
+	return ok
+end
+
 local function saveConfig()
 	LPH_ATTRIBUTES(VM(NONE))
-	if hub.saveQueued or hub.kai.on then
+	if hub.kai.on then
+		return
+	end
+	hub.saveDirty = true
+	if hub.saveQueued then
 		return
 	end
 	hub.saveQueued = true
@@ -5404,10 +5439,20 @@ local function saveConfig()
 			return
 		end
 		hub.saveQueued = false
-		ensureFolders()
-		pcall(function()
-			writefile(PATHS.config, HttpService:JSONEncode({ settings = hub.settings }))
-		end)
+		if hub.configWrite() then
+			hub.saveFails = 0
+			return
+		end
+		hub.saveFails = (hub.saveFails or 0) + 1
+		if hub.saveFails == 5 then
+			pcall(genv.OrderHubNotify, "Settings could not be saved (config file write failed).", 8)
+		end
+		if hub.saveFails <= 5 then
+			task.wait(2)
+			if hub.alive and hub.saveDirty then
+				saveConfig()
+			end
+		end
 	end)
 end
 
@@ -18421,7 +18466,11 @@ function autoPlay.smart.pick(entries, ctx)
 			end
 			if keep then
 				cands = places
-				s.placePhase = #places
+				local left = 0
+				for _, c in ipairs(places) do
+					left += math.max(c.entry.cap - #c.entry.models, 1)
+				end
+				s.placePhase = left
 			end
 		end
 	end
@@ -31733,10 +31782,18 @@ function hub.kai.bag()
 	LPH_ATTRIBUTES(VM(NONE))
 	local kai = hub.kai
 	local out = { units = 0, skins = 0, unitCap = kai.caps.units or kai.caps.unit, skinCap = kai.caps.skins or kai.caps.skin or 100 }
-	for _ in pairs(hub.unitCare.owned()) do
-		out.units += 1
-	end
 	local session = gameSession()
+	local ownedData = nil
+	pcall(function()
+		ownedData = session.collection.collection_profile_data.owned_units
+	end)
+	if type(ownedData) == "table" then
+		for _ in pairs(ownedData) do
+			out.units += 1
+		end
+	else
+		out.units = nil
+	end
 	pcall(function()
 		for key, value in pairs(session.collection.collection_profile_data) do
 			local lowered = string.lower(tostring(key))
@@ -31745,7 +31802,7 @@ function hub.kai.bag()
 			end
 		end
 	end)
-	pcall(function()
+	local okSkins = pcall(function()
 		local items = require(ReplicatedStorage.src.Data.Items)
 		for _, entry in pairs(session.inventory.inventory_profile_data.unique_items) do
 			local data = type(entry) == "table" and items[entry.item_id]
@@ -31754,12 +31811,18 @@ function hub.kai.bag()
 			end
 		end
 	end)
+	if not okSkins then
+		out.skins = nil
+	end
 	return out
 end
 
 function hub.kai.bagLine(label, have, cap)
 	LPH_ATTRIBUTES(VM(NONE))
 	local comma = hub.webhook.comma
+	if type(have) ~= "number" then
+		return label .. ": unknown (data not loaded)", false
+	end
 	if not cap or cap <= 0 then
 		return label .. ": " .. comma(have) .. " (limit not seen yet)", false
 	end
@@ -32834,6 +32897,15 @@ function hub.webhook.post(payload)
 	local body = HttpService:JSONEncode(payload)
 	local code = nil
 	for attempt = 1, 6 do
+		if attempt > 1 then
+			if not hub.alive then
+				return false
+			end
+			if tostring(hub.settings.webhookUrl or "") ~= url then
+				hub.webhook.setState("Cancelled (URL changed)")
+				return false
+			end
+		end
 		local reply = nil
 		task.spawn(function()
 			reply = table.pack(pcall(send, {
@@ -33047,7 +33119,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "8594e826bfeca37a6ecf0b77629435478b48268b7e440e5c",
-		VERSION = "v466",
+		VERSION = "v467",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -39999,11 +40071,9 @@ end
 function hub.destroy()
 	LPH_ATTRIBUTES(VM(NONE))
 	hub.alive = false
-	if hub.saveQueued then
+	if hub.saveQueued or hub.saveDirty then
 		hub.saveQueued = false
-		pcall(function()
-			writefile(PATHS.config, HttpService:JSONEncode({ settings = hub.settings }))
-		end)
+		pcall(hub.configWrite)
 	end
 	genv.AnimeAdventureHandler = nil
 	genv.AnimeAdventureRecorder3 = nil
