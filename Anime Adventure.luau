@@ -13855,6 +13855,16 @@ function buffLoop.isBuffUnit(unitId)
 	return info ~= nil and buffLoop.skillInfo(buffLoop.scriptedUnits[unitId] or info.active_attack) ~= nil
 end
 
+function autoPlay.supportUnit(unitId)
+	LPH_ATTRIBUTES(VM(NONE))
+	if buffLoop.isBuffUnit(unitId) then
+		return true
+	end
+	local id = buffLoop.baseId and buffLoop.baseId(unitId) or unitId
+	local info = unitData(id) or unitData(unitId)
+	return type(info) == "table" and (info._NO_ATTACKS_UNIT == true or info._show_as_buff_unit == true)
+end
+
 function buffLoop.reach(unitId)
 	LPH_ATTRIBUTES(VM(NONE))
 	if buffLoop.baseId then
@@ -18752,7 +18762,7 @@ function autoPlay.placeList(entries)
 		if entry.farm then
 			return 2
 		end
-		if buffLoop.isBuffUnit(entry.unitId) then
+		if autoPlay.supportUnit(entry.unitId) then
 			return 1
 		end
 		return 0
@@ -18775,6 +18785,11 @@ function autoPlay.smart.pick(entries, ctx)
 	LPH_ATTRIBUTES(VM(NONE))
 	local s = autoPlay.smart
 	local danger = s.danger()
+	local okPressed, pressed = pcall(hub.arena.pressure)
+	s.arenaPressed = okPressed and pressed == true and hub.arena.realOn == true
+	if s.arenaPressed then
+		danger = true
+	end
 	local money = myResource()
 	local now = os.clock()
 	if s.earnRound ~= hub.round or not s.earnLog then
@@ -18792,7 +18807,7 @@ function autoPlay.smart.pick(entries, ctx)
 	local cands = {}
 	local hitters = 0
 	for _, entry in ipairs(entries) do
-		if entry.farm ~= true and not buffLoop.isBuffUnit(entry.unitId) then
+		if entry.farm ~= true and not autoPlay.supportUnit(entry.unitId) then
 			hitters += #entry.models
 		end
 	end
@@ -18813,7 +18828,7 @@ function autoPlay.smart.pick(entries, ctx)
 		local skipFarm = farm and (ctx.lastWave or danger)
 		local first = entry.models[1]
 		local mult = s.liveMult(entry.unitId, first)
-		local support = buffLoop.isBuffUnit(entry.unitId)
+		local support = autoPlay.supportUnit(entry.unitId)
 		if entry.slot < 100 and #entry.models < entry.cap and ctx.roomy and not (ctx.lastWave and farm) and os.clock() >= (autoPlay.placeRest[entry.uuid] or 0) and os.clock() >= (autoPlay.placePause or 0) then
 			if ctx.laneWait and not farm then
 				autoPlay.laneWaiting = true
@@ -18930,6 +18945,9 @@ function autoPlay.smart.pick(entries, ctx)
 		else
 			eff = (median or (1 / cost)) * 0.8
 		end
+		if c.support and danger then
+			eff *= 0.05
+		end
 		c.eff = eff
 		local stepNow = step
 		if c.farmGain then
@@ -18955,6 +18973,9 @@ function autoPlay.smart.pick(entries, ctx)
 	local function reason(c)
 		if s.placePhase and c.kind == "place" and not danger then
 			return string.format("AI: placing every unit before upgrades (%d to place)", s.placePhase)
+		end
+		if danger and s.arenaPressed then
+			return "AI: Stadium base under attack, buying damage"
 		end
 		if danger then
 			return string.format("AI: enemies at %d%% of the path, buying damage", math.floor((s.dangerFar or 0) * 100))
@@ -19411,10 +19432,7 @@ local function nextAction()
 		end
 	end
 	autoPlay.smartOn = false
-	local okArena, inArena = pcall(function()
-		return hub.arena.field() ~= nil
-	end)
-	if autoPlay.style() == "Smart AI" and not (okArena and inArena) and not (okOrder and arenaOrder) and not holdOthers and not anySellMax and not autoPlay.waveReached("upgradeAllWave") and not autoPlay.griffin.active() then
+	if autoPlay.style() == "Smart AI" and not (okOrder and arenaOrder) and not holdOthers and not anySellMax and not autoPlay.waveReached("upgradeAllWave") and not autoPlay.griffin.active() then
 		autoPlay.smartOn = true
 		autoPlay.costMissing = nil
 		local okSmart, smartAction = pcall(autoPlay.smart.pick, entries, { roomy = roomy, lastWave = lastWave, laneWait = laneWait, upgrade = hub.settings.autoPlayUpgrade == true, sequential = hub.settings.sequentialUpgrade ~= false })
@@ -20755,10 +20773,11 @@ local function useSkills()
 			local castValue = stats and stats:FindFirstChild("last_active_cast")
 			local castBefore = castValue and castValue.Value
 			local before = nil
+			autoPlay.noFuse = autoPlay.noFuse or {}
 			if string.find(attack, "fusion", 1, true) then
 				before = {}
 				for _, owned in ipairs(unitModels()) do
-					local uuid = modelUuid(owned)
+					local uuid = not isSummon(owned) and modelUuid(owned) or nil
 					if uuid then
 						before[uuid] = true
 					end
@@ -20796,7 +20815,7 @@ local function useSkills()
 					autoPlay.nextSkill[model] = os.clock() + backoff
 				else
 					autoPlay.skillBackoff[model] = nil
-					if before then
+					if before and os.clock() >= (autoPlay.noFuse[attack] or 0) then
 						autoPlay.fusingUntil = os.clock() + 3
 					end
 				end
@@ -20810,10 +20829,18 @@ local function useSkills()
 							now[uuid] = true
 						end
 					end
+					local ate = false
 					for uuid in pairs(before) do
 						if not now[uuid] then
 							autoPlay.consumed[uuid] = true
+							ate = true
 						end
+					end
+					if ate then
+						autoPlay.noFuse[attack] = nil
+					else
+						autoPlay.noFuse[attack] = os.clock() + 60
+						autoPlay.fusingUntil = 0
 					end
 				end
 			end)
@@ -25613,7 +25640,7 @@ function hub.arena.placeOrder(entries)
 	local pressed = hub.arena.pressure()
 	local damage, rest, placed, room = {}, {}, 0, 0
 	for _, entry in ipairs(entries) do
-		if entry.slot < 100 and not entry.farm and not buffLoop.isBuffUnit(entry.unitId) and (tonumber(entry.cap) or 0) > 0 then
+		if entry.slot < 100 and not entry.farm and not autoPlay.supportUnit(entry.unitId) and (tonumber(entry.cap) or 0) > 0 then
 			table.insert(damage, entry)
 			placed += #entry.models
 			room += entry.cap
@@ -25621,7 +25648,7 @@ function hub.arena.placeOrder(entries)
 			table.insert(rest, entry)
 		end
 	end
-	if #damage == 0 or (not pressed and placed >= math.min(3, room)) then
+	if #damage == 0 or placed >= room or (not pressed and placed >= math.min(3, room)) then
 		return nil
 	end
 	table.sort(damage, function(a, b)
@@ -26309,6 +26336,7 @@ function hub.arena.pressure()
 	local a = hub.arena
 	if not a.rush() or hub.finishedAt then
 		a.pressureOn = false
+		a.realOn = false
 		return false
 	end
 	if a.pressureAt and os.clock() - a.pressureAt < 0.5 then
@@ -26332,6 +26360,7 @@ function hub.arena.pressure()
 		a.lastBaseRound = hub.round
 	end
 	local on = os.clock() - (a.hitAt or -100) < 15
+	local real = on
 	if not on then
 		local centre = arena and arena:GetAttribute("_base_centre")
 		centre = typeof(centre) == "Vector3" and centre or nil
@@ -26347,6 +26376,7 @@ function hub.arena.pressure()
 					local dx, dz = root.Position.X - centre.X, root.Position.Z - centre.Z
 					if dx * dx + dz * dz <= 1024 then
 						on = true
+						real = true
 						break
 					end
 				end
@@ -26357,7 +26387,11 @@ function hub.arena.pressure()
 	if on then
 		a.pressureUntil = os.clock() + 8
 	end
+	if real then
+		a.realUntil = os.clock() + 8
+	end
 	a.pressureOn = os.clock() < (a.pressureUntil or 0)
+	a.realOn = os.clock() < (a.realUntil or 0)
 	return a.pressureOn
 end
 
@@ -26586,7 +26620,7 @@ function hub.arena.fighters()
 	for _, model in ipairs(unitModels()) do
 		local id = modelUnitId(model)
 		local info = type(id) == "string" and unitData(id) or nil
-		if type(id) == "string" and not (info and info._defense) and not isFarm(id) and not buffLoop.isBuffUnit(id) then
+		if type(id) == "string" and not (info and info._defense) and not isFarm(id) and not autoPlay.supportUnit(id) then
 			local ok, pos = pcall(function()
 				return model:GetPivot().Position
 			end)
@@ -27852,6 +27886,19 @@ function hub.arena.gameAutoTick()
 		return
 	end
 	a.gameAutoAt = os.clock() + 3
+	if hub.settings.autoPlayUpgrade ~= false and LocalPlayer:GetAttribute("_auto_upgrade_paused") ~= true and os.clock() >= (a.autoUpgAt or 0) then
+		local folder = workspace:FindFirstChild("_UNITS")
+		for _, unit in ipairs(folder and folder:GetChildren() or {}) do
+			local stats = unit:FindFirstChild("_stats")
+			local owner = stats and stats:FindFirstChild("player")
+			if owner and owner.Value == LocalPlayer and typeof(unit:GetAttribute("_auto_upgrade")) == "number" then
+				a.autoUpgAt = os.clock() + 10
+				local ok = pcall(invoke, "set_auto_upgrade_paused", true)
+				a.replayNote = ok and "Paused the game's own Auto Upgrades so Order Auto Play does every upgrade" or "Could not pause the game's own Auto Upgrades"
+				break
+			end
+		end
+	end
 	local here = a.here()
 	if not (type(here) == "table" and here._heavens_arena_mode == "training") then
 		return
@@ -33757,7 +33804,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "8594e826bfeca37a6ecf0b77629435478b48268b7e440e5c",
-		VERSION = "v473",
+		VERSION = "v474",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
