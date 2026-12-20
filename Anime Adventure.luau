@@ -4762,6 +4762,14 @@ local defaults = {
 	arenaNearBase = true,
 	arenaBoosts = false,
 	arenaBuyHealth = false,
+	arenaFarmFloor = 0,
+	arenaBuyBucket = false,
+	arenaBuyTeacup = false,
+	arenaBoostStock = 100,
+	arenaTicketKeep = 0,
+	arenaBucketUse = "Survival Only",
+	arenaTeacupUse = "Survival + Fights",
+	arenaBoostMinFloor = 0,
 	autoDailyChallenge = false,
 	challengeMode = "Solo",
 	dailyTry = {},
@@ -25347,6 +25355,11 @@ end
 hub.arena = {
 	name = "Heaven's Stadium",
 	modes = { "Climb", "Fight", "Training", "Survival" },
+	boostUses = { "Off (Save Them)", "Daily x3 Bonus Only", "Survival Only", "Fights Only", "Survival + Fights" },
+	boostShop = {
+		{ id = "arena_fortune_teacup", flag = "arenaBuyTeacup", price = 2500, name = "Fortune Teacup" },
+		{ id = "arena_candy_bucket", flag = "arenaBuyBucket", price = 500, name = "Candy Bucket" },
+	},
 	stuckModes = { "Training", "Fight" },
 	survivalOuts = { "Fight Top Floor", "Climb", "Training Top Floor" },
 	placeIds = { "arena_barricade", "arena_mine", "arena_air_cannon", "arena_gum_cannon", "arena_lighthouse", "arena_wall" },
@@ -25745,10 +25758,110 @@ function hub.arena.target()
 	end
 	if mode == "Climb" then
 		return info.floor, "climb", why, healFirst
-	elseif mode == "Fight" then
-		return math.max(1, info.fightTop), "fight", why, healFirst
 	end
-	return math.max(1, info.trainingTop), "training", why, false
+	local top = mode == "Fight" and math.max(1, info.fightTop) or math.max(1, info.trainingTop)
+	local pick = math.floor(tonumber(hub.settings.arenaFarmFloor) or 0)
+	if pick > 0 and mode == hub.settings.arenaMode then
+		if pick <= top then
+			top = pick
+			why = why or string.format("farming Floor %d only", pick)
+		else
+			why = why or string.format("Floor %d is not open yet, using Floor %d", pick, top)
+		end
+	end
+	if mode == "Fight" then
+		return top, "fight", why, healFirst
+	end
+	return top, "training", why, false
+end
+
+function hub.arena.dailyWatch()
+	LPH_ATTRIBUTES(VM(NONE))
+	local a = hub.arena
+	if hub.finishedAt or os.clock() < (a.dailyAt or 0) then
+		return
+	end
+	a.dailyAt = os.clock() + 5
+	local core = a.core()
+	local data = a.data()
+	if not core or type(data) ~= "table" then
+		return
+	end
+	local ok, left = pcall(core.daily_bonus_left, data, workspace:GetServerTimeNow())
+	if ok and type(left) == "number" then
+		a.dailyLive = left > 0
+		a.dailyLeft = left
+	end
+end
+
+function hub.arena.boostAllowed(pick, mode, floor)
+	LPH_ATTRIBUTES(VM(NONE))
+	local a = hub.arena
+	local minFloor = math.floor(tonumber(hub.settings.arenaBoostMinFloor) or 0)
+	local fightOk = mode ~= "survival" and (tonumber(floor) or 0) >= minFloor
+	if pick == "Off (Save Them)" then
+		return false
+	elseif pick == "Daily x3 Bonus Only" then
+		return a.dailyLive == true and (mode == "survival" or fightOk)
+	elseif pick == "Survival Only" then
+		return mode == "survival"
+	elseif pick == "Fights Only" then
+		return fightOk
+	end
+	return mode == "survival" or fightOk
+end
+
+function hub.arena.boostShopTick()
+	LPH_ATTRIBUTES(VM(NONE))
+	local a = hub.arena
+	local want = math.max(0, math.floor(tonumber(hub.settings.arenaBoostStock) or 100))
+	local keep = math.max(0, math.floor(tonumber(hub.settings.arenaTicketKeep) or 0))
+	local tickets = itemCount("arena_ticket")
+	local pending = a.boostPending
+	if pending then
+		if itemCount(pending.id) > pending.before then
+			a.boostPending = nil
+			a.boostShopFails = 0
+		elseif os.clock() - pending.at < 8 then
+			return
+		else
+			a.boostPending = nil
+			a.boostShopFails = (a.boostShopFails or 0) + 1
+			if a.boostShopFails >= 2 then
+				a.boostShopFails = 0
+				a.boostShopBlock = a.boostShopBlock or {}
+				a.boostShopBlock[pending.id] = os.clock() + 120
+				a.shopState = string.format("The game did not give the %s (locked or not enough Tickets), trying again in 2 min", pending.name)
+				return
+			end
+		end
+	end
+	local best, bestNeed = nil, nil
+	for _, item in ipairs(a.boostShop) do
+		if hub.settings[item.flag] and os.clock() >= (a.boostShopBlock and a.boostShopBlock[item.id] or 0) then
+			local owned = itemCount(item.id)
+			local need = want - owned
+			if need > 0 and (not best or owned < itemCount(best.id)) then
+				best, bestNeed = item, need
+			end
+		end
+	end
+	if not best then
+		a.shopState = string.format("Boosts: you have %d Candy Buckets, %d Teacups (goal %d each)", itemCount("arena_candy_bucket"), itemCount("arena_fortune_teacup"), want)
+		return
+	end
+	local afford = math.floor(math.max(0, tickets - keep) / best.price)
+	if afford < 1 then
+		a.shopState = string.format("Saving for a %s: %d/%d Tickets (keeping %d)", best.name, tickets, best.price + keep, keep)
+		return
+	end
+	local count = math.min(bestNeed, afford)
+	local amount = count >= 100 and "100" or (count >= 10 and "10" or "1")
+	local before = itemCount(best.id)
+	local result = invoke("buy_arena_shop_item", best.id, amount)
+	a.nextShop = os.clock() + 3
+	a.boostPending = { id = best.id, name = best.name, before = before, at = os.clock() }
+	a.shopState = result == false and string.format("The game said no to %s x%s, checking", best.name, amount) or string.format("Buying %s x%s for %d Tickets (had %d)", best.name, amount, best.price * tonumber(amount), before)
 end
 
 function hub.arena.wanted()
@@ -26114,11 +26227,14 @@ function hub.arena.settleBoosts()
 	end
 	local cap = math.max(1, tonumber(stats.boost_cap) or 12)
 	local buckets, teacups = 0, 0
+	local floorHere = tonumber(here._heavens_arena_floor) or 0
 	if hub.settings.arenaOn and hub.settings.arenaBoosts then
-		if mode == "survival" then
+		if a.boostAllowed(hub.settings.arenaBucketUse or "Survival Only", mode, floorHere) then
 			buckets = math.min(itemCount("arena_candy_bucket"), cap)
 		end
-		teacups = math.min(itemCount("arena_fortune_teacup"), cap)
+		if a.boostAllowed(hub.settings.arenaTeacupUse or "Survival + Fights", mode, floorHere) then
+			teacups = math.min(itemCount("arena_fortune_teacup"), cap)
+		end
 	end
 	if buckets + teacups > 0 then
 		task.spawn(function()
@@ -26456,7 +26572,7 @@ end
 function hub.arena.shopTick()
 	LPH_ATTRIBUTES(VM(NONE))
 	local a = hub.arena
-	if not (hub.settings.arenaBuyHealth or hub.settings.arenaBuyDefense) or game.PlaceId ~= 8304191830 or os.clock() < a.nextShop then
+	if not (hub.settings.arenaBuyHealth or hub.settings.arenaBuyDefense or hub.settings.arenaBuyBucket or hub.settings.arenaBuyTeacup) or game.PlaceId ~= 8304191830 or os.clock() < a.nextShop then
 		return
 	end
 	a.nextShop = os.clock() + 20
@@ -26470,8 +26586,19 @@ function hub.arena.shopTick()
 		return
 	end
 	if hub.settings.arenaBuyDefense then
-		a.defenseTick(core, data)
+		if a.defenseTick(core, data) == "done" and (hub.settings.arenaBuyBucket or hub.settings.arenaBuyTeacup) then
+			a.boostShopTick()
+		end
 		return
+	end
+	if not hub.settings.arenaBuyHealth then
+		a.boostShopTick()
+		return
+	end
+	local healthDone = function()
+		if hub.settings.arenaBuyBucket or hub.settings.arenaBuyTeacup then
+			a.boostShopTick()
+		end
 	end
 	local ok, level, price, cap, nextFloor = pcall(function()
 		local lvl = core.max_health_level(data)
@@ -26485,10 +26612,12 @@ function hub.arena.shopTick()
 	local tickets = itemCount("arena_ticket")
 	if not price then
 		a.shopState = string.format("Max Health is maxed (Lv %d)", level)
+		healthDone()
 		return
 	end
 	if level >= cap then
 		a.shopState = string.format("Max Health Lv %d, the next level unlocks at Floor %s", level, tostring(nextFloor or "?"))
+		healthDone()
 		return
 	end
 	if tickets < price then
@@ -26569,15 +26698,16 @@ function hub.arena.defenseTick(core, data)
 			local name = a.defenseName(entry.id)
 			if tickets < price then
 				a.shopState = string.format("Saving for %s Lv %d: %d/%d Tickets", name, (tonumber(level) or 0) + 1, tickets, price)
-				return
+				return "saving"
 			end
 			local result = invoke("buy_arena_shop_item", entry.id, "1")
 			a.nextShop = os.clock() + 3
 			a.shopState = result ~= false and string.format("Upgraded %s to Lv %d for %d Tickets", name, (tonumber(level) or 0) + 1, price) or string.format("%s upgrade failed, retrying", name)
-			return
+			return "bought"
 		end
 	end
 	a.shopState = "Every chosen upgrade is maxed or waits for a higher floor"
+	return "done"
 end
 
 function hub.arena.laneSamples()
@@ -33804,7 +33934,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "8594e826bfeca37a6ecf0b77629435478b48268b7e440e5c",
-		VERSION = "v474",
+		VERSION = "v475",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -36821,6 +36951,19 @@ local function buildUi()
 			end
 		end,
 	})
+	ui.arenaLeft:Slider({
+		Name = "Farm Floor For Fight/Training (0 = top floor)",
+		Minimum = 0,
+		Maximum = 200,
+		Default = math.clamp(math.floor(tonumber(hub.settings.arenaFarmFloor) or 0), 0, 200),
+		DisplayMethod = "Value",
+		Precision = 0,
+		Callback = function(value)
+			if not ui.suppress then
+				setFlag("arenaFarmFloor", math.clamp(math.floor(tonumber(value) or 0), 0, 200))
+			end
+		end,
+	})
 	ui.arenaLeft:Toggle({
 		Name = "Auto Join Team For Survival",
 		Default = hub.settings.arenaSurvivalJoin ~= false,
@@ -37114,11 +37257,46 @@ local function buildUi()
 		end,
 	})
 	ui.arenaRight:Toggle({
-		Name = "Use Boosts: Teacups On Wins, Buckets In Survival",
+		Name = "Use Boosts After Runs",
 		Default = hub.settings.arenaBoosts == true,
 		Callback = function(value)
 			if not ui.suppress then
 				setFlag("arenaBoosts", value == true)
+			end
+		end,
+	})
+	ui.arenaRight:Dropdown({
+		Name = "Use Candy Buckets On",
+		Required = true,
+		Options = hub.arena.boostUses,
+		Default = table.find(hub.arena.boostUses, hub.settings.arenaBucketUse) or 3,
+		Callback = function(value)
+			if type(value) == "string" and not ui.suppress then
+				setFlag("arenaBucketUse", value)
+			end
+		end,
+	})
+	ui.arenaRight:Dropdown({
+		Name = "Use Fortune Teacups On",
+		Required = true,
+		Options = hub.arena.boostUses,
+		Default = table.find(hub.arena.boostUses, hub.settings.arenaTeacupUse) or 5,
+		Callback = function(value)
+			if type(value) == "string" and not ui.suppress then
+				setFlag("arenaTeacupUse", value)
+			end
+		end,
+	})
+	ui.arenaRight:Slider({
+		Name = "Boosts On Fights From Floor (0 = any)",
+		Minimum = 0,
+		Maximum = 200,
+		Default = math.clamp(math.floor(tonumber(hub.settings.arenaBoostMinFloor) or 0), 0, 200),
+		DisplayMethod = "Value",
+		Precision = 0,
+		Callback = function(value)
+			if not ui.suppress then
+				setFlag("arenaBoostMinFloor", math.clamp(math.floor(tonumber(value) or 0), 0, 200))
 			end
 		end,
 	})
@@ -37131,6 +37309,52 @@ local function buildUi()
 				setFlag("arenaBuyHealth", value == true)
 				hub.arena.nextShop = 0
 				hub.arena.shopState = value and "Waiting for the lobby" or "Off"
+			end
+		end,
+	})
+	ui.arenaRight:Toggle({
+		Name = "Auto Buy Candy Buckets (500 Tickets)",
+		Default = hub.settings.arenaBuyBucket == true,
+		Callback = function(value)
+			if not ui.suppress then
+				setFlag("arenaBuyBucket", value == true)
+				hub.arena.nextShop = 0
+			end
+		end,
+	})
+	ui.arenaRight:Toggle({
+		Name = "Auto Buy Fortune Teacups (2500 Tickets)",
+		Default = hub.settings.arenaBuyTeacup == true,
+		Callback = function(value)
+			if not ui.suppress then
+				setFlag("arenaBuyTeacup", value == true)
+				hub.arena.nextShop = 0
+			end
+		end,
+	})
+	ui.arenaRight:Slider({
+		Name = "Buy Boosts Until I Own",
+		Minimum = 1,
+		Maximum = 1000,
+		Default = math.clamp(math.floor(tonumber(hub.settings.arenaBoostStock) or 100), 1, 1000),
+		DisplayMethod = "Value",
+		Precision = 0,
+		Callback = function(value)
+			if not ui.suppress then
+				setFlag("arenaBoostStock", math.clamp(math.floor(tonumber(value) or 100), 1, 1000))
+			end
+		end,
+	})
+	ui.arenaRight:Slider({
+		Name = "Keep At Least Tickets",
+		Minimum = 0,
+		Maximum = 100000,
+		Default = math.clamp(math.floor(tonumber(hub.settings.arenaTicketKeep) or 0), 0, 100000),
+		DisplayMethod = "Value",
+		Precision = 0,
+		Callback = function(value)
+			if not ui.suppress then
+				setFlag("arenaTicketKeep", math.clamp(math.floor(tonumber(value) or 0), 0, 100000))
 			end
 		end,
 	})
@@ -41866,6 +42090,7 @@ spawnThread(function()
 		pcall(mainTick)
 		pcall(hub.misty.tick)
 		pcall(hub.arena.gameAutoTick)
+		pcall(hub.arena.dailyWatch)
 		pcall(hub.arena.placeTick)
 		pcall(hub.arena.wallCareTick)
 		pcall(hub.stuck.tick)
