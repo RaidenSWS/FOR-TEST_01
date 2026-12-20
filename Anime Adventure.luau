@@ -4674,6 +4674,7 @@ local defaults = {
 	autoPlaySkill = false,
 	sequentialUpgrade = true,
 	smartPlay = true,
+	smartPlacement = true,
 	placeAllFirst = true,
 	leftoverUpgrade = false,
 	autoSummerHunt = false,
@@ -11758,6 +11759,7 @@ function autoPlay.matchReset()
 	autoPlay.liveLanes = { seen = {}, count = 0, at = 0, since = os.clock() }
 	autoPlay.coverage = {}
 	autoPlay.coverNote = nil
+	autoPlay.formationNote = nil
 	autoPlay.mergeKey = nil
 	autoPlay.laneFolders = {}
 	for index, points in ipairs(laneWaypoints()) do
@@ -11880,7 +11882,7 @@ function autoPlay.buildNow(key)
 			local steps = math.max(1, math.floor(length / 1.5))
 			for s = 0, steps - 1 do
 				local alpha = s / steps
-				table.insert(autoPlay.path, { pos = a:Lerp(b, alpha), progress = (walked + length * alpha) / math.max(total, 1), lane = laneIndex })
+				table.insert(autoPlay.path, { pos = a:Lerp(b, alpha), span = length / steps, progress = (walked + length * alpha) / math.max(total, 1), lane = laneIndex })
 			end
 			walked += length
 		end
@@ -12705,7 +12707,7 @@ function autoPlay.laneCoverFor(range, kind)
 	LPH_ATTRIBUTES(VM(NONE))
 	range = math.max(4, tonumber(range) or 10) * 0.9
 	local cut = autoPlay.sandCut()
-	local baseKey = "laneMask_" .. tostring(math.floor(range)) .. "_" .. cut
+	local baseKey = "laneMask_" .. tostring(range) .. "_" .. cut
 	local cacheKey = baseKey .. "_" .. tostring(kind or "all")
 	local cached = autoPlay.coverage[cacheKey] or autoPlay.coverage[baseKey .. "_all"]
 	if cached then
@@ -12772,9 +12774,10 @@ function autoPlay.laneCoverFor(range, kind)
 	return masks, depths
 end
 
-function autoPlay.laneCoverScore(depth, laneTargets, load, pos)
+function autoPlay.laneCoverScore(depth, laneTargets, load, pos, balance)
 	LPH_ATTRIBUTES(VM(NONE))
 	local covered, total, value, deep, close = 0, 0, 0, 0, math.huge
+	local shallow = 9
 	for lane, point in pairs(laneTargets) do
 		total += 1
 		local count = depth and depth[lane] or 0
@@ -12782,13 +12785,14 @@ function autoPlay.laneCoverScore(depth, laneTargets, load, pos)
 			covered += 1
 			value += 1000 / (1 + (load[lane] or 0))
 			deep += math.min(count, 14)
+			shallow = math.min(shallow, count)
 			close = math.min(close, flat(pos, point))
 		end
 	end
 	if covered == 0 then
 		return nil, 0, total
 	end
-	return covered * 5000 + (covered >= total and 4000 or 0) + value + math.min(deep, 6 * covered) * 4 - close * 25, covered, total
+	return covered * 5000 + (covered >= total and 4000 or 0) + value + math.min(deep, 6 * covered) * 4 - close * 25 + (balance and shallow * 14 or 0), covered, total
 end
 
 function autoPlay.splitLane(byLane)
@@ -13094,6 +13098,130 @@ function autoPlay.takenBy(pos, radius)
 	return result
 end
 
+function autoPlay.pathSpan(pos, reach, cut)
+	LPH_ATTRIBUTES(VM(NONE))
+	local total = 0
+	local limit = reach * reach
+	for _, sample in ipairs(autoPlay.samplesNear(pos, reach)) do
+		local dx, dz = pos.X - sample.pos.X, pos.Z - sample.pos.Z
+		if dx * dx + dz * dz <= limit and sample.progress >= cut and autoPlay.laneOn(sample.lane or 1) then
+			total += sample.span or 1.5
+		end
+	end
+	return total
+end
+
+function autoPlay.formationRoom(plan, list, occupied, radius, cut, spans, reserve, inner)
+	LPH_ATTRIBUTES(VM(NONE))
+	local reach = plan.reach or plan.nextBuff
+	local cells = math.ceil(reach / autoPlay.cellSize)
+	local gap = math.max(radius, plan.nextRadius or radius) + 0.4
+	local attack = plan.nextRange or plan.reach
+	local grid = autoPlay.candidateCells(plan.nextKind)
+	local known = {}
+	local function useful(index)
+		local item = list[index]
+		if reserve and inner > 0 and flat(item.pos, reserve) < inner then
+			return false
+		end
+		if not spotIsFree(item, plan.nextRadius or radius, occupied) or autoPlay.griffin.blocks(item) then
+			return false
+		end
+		if not plan.support then
+			local value = 1
+			for i = 1, math.min(4, #plan.attackers) do
+				if flat(item.pos, plan.attackers[i]) <= plan.nextBuff then
+					value += 1
+				end
+			end
+			return value
+		end
+		local span = spans[index]
+		if not span then
+			span = autoPlay.pathSpan(item.pos, attack, cut)
+			spans[index] = span
+		end
+		return span >= attack * 0.85 and 1 or false
+	end
+	return function(pos)
+		local center = autoPlay.cellKey(pos.X, pos.Z)
+		local count = 0
+		for x = -cells, cells do
+			for z = -cells, cells do
+				local bucket = grid[center + x * 131072 + z]
+				if bucket then
+					for _, index in ipairs(bucket) do
+						local distance = flat(list[index].pos, pos)
+						if distance >= gap and distance <= reach then
+							if known[index] == nil then
+								known[index] = useful(index)
+							end
+							if known[index] then
+								count += known[index]
+								if count >= 5 then
+									return 5
+								end
+							end
+						end
+					end
+				end
+			end
+		end
+		return count
+	end
+end
+
+
+
+function autoPlay.formationFit(pos, plan)
+	LPH_ATTRIBUTES(VM(NONE))
+	local count, best, edge, missed = 0, 0, 1, math.huge
+	for i, point in ipairs(plan.allies) do
+		local gap = flat(pos, point)
+		local reach = plan.radii[i]
+		if gap <= reach then
+			local margin = 1 - gap / reach
+			count += 1
+			edge = math.min(edge, margin)
+			best = math.max(best, margin)
+		else
+			missed = math.min(missed, gap - reach)
+		end
+	end
+	if not plan.support then
+		if count == 0 then
+			return 0, 0
+		end
+		return 8 + math.min(count - 1, 3) * 2 + best * 4, count
+	end
+	local group = 0
+	if #plan.peers > 0 then
+		local sum, farthest = 0, 0
+		for _, peer in ipairs(plan.peers) do
+			local distance = flat(pos, peer.pos) / math.min(plan.reach, peer.reach)
+			sum += math.min(distance, 2)
+			farthest = math.max(farthest, math.min(distance, 2))
+		end
+		group = 40 * (2 - farthest - sum / #plan.peers)
+	end
+	if count == 0 then
+		return group - (#plan.allies > 0 and math.min(missed, 100) * 3 or 0), 0
+	end
+	return group + edge * 60 + best * 10, count
+end
+
+function autoPlay.beforeSpot(a, b)
+	LPH_ATTRIBUTES(VM(NONE))
+	if a.X ~= b.X then
+		return a.X < b.X
+	end
+	if a.Z ~= b.Z then
+		return a.Z < b.Z
+	end
+	return a.Y < b.Y
+end
+
+
 local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 	LPH_ATTRIBUTES(VM(NONE))
 	local info = unitData(unitId) or {}
@@ -13121,6 +13249,13 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 	if buffAura and #buffAura == 0 then
 		buffAura = nil
 	end
+	local smart = cluster and cluster.smart and not guard and not farm and not spread and not byPath
+	local joinTeam = smart and isBuff and (#cluster.allies > 0 or #cluster.peers > 0)
+	local followTeam = joinTeam and not ownPlacement
+	local flexible = smart and not ownPlacement and not crowd and not multiLane
+	local seedTeam = flexible and isBuff and #cluster.allies == 0
+	local planSupport = flexible and isBuff and (seedTeam or cluster.nextRange)
+	local seekBuff = flexible and not isBuff and #cluster.allies > 0
 	if guard then
 		targets = autoPlay.pathTargets(96)
 		if #targets == 0 then
@@ -13147,7 +13282,7 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 				if lane and byLane[lane] then
 					targets = { byLane[lane] }
 				end
-			elseif splitMode ~= "Off" then
+			elseif splitMode ~= "Off" and not joinTeam then
 				laneMasks, laneDepths = autoPlay.laneCoverFor(info.range, (not allowBoth) and (wantHill and "hill" or "ground") or nil)
 				laneLoad = isBuff and {} or autoPlay.laneLoad()
 				laneScoreTargets = byLane
@@ -13181,14 +13316,28 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 		spread.slot = slotPoint
 	end
 	local sandScores = nil
-	if anchor and not targets and not slotPoint and not farm and not isBuff and autoPlay.sandCut() > 0 then
+	if not smart and anchor and not targets and not slotPoint and not farm and not isBuff and autoPlay.sandCut() > 0 then
 		sandScores = coverageFor(info.range)
 	end
 	local occupied = autoPlay.occupancy()
-	local bestIndex, bestScore = nil, nil
-	local nearOnly = anchor ~= nil and inner == 0 and not allowBoth and not sandScores and not targets and not slotPoint and #autoPlay.candidates > 1500
+	local bestIndex, bestScore, bestTier = nil, nil, nil
+	local bestCount = 0
+	local pathReach = planSupport and (cluster.nextRange or cluster.reach) or (tonumber(info.range) or 0) * 0.9
+	local checkPath = smart and (not isBuff or planSupport) and not laneMasks and pathReach > 0 and autoPlay.path and #autoPlay.path > 0
+	local cut = checkPath and autoPlay.sandCut()
+	local spans = nil
+	if checkPath then
+		local key = "span_" .. tostring(pathReach) .. "_" .. tostring(cut)
+		spans = autoPlay.coverage[key] or {}
+		if not autoPlay.building then
+			autoPlay.coverage[key] = spans
+		end
+	end
+	local nearOnly = anchor ~= nil and not joinTeam and not seekBuff and inner == 0 and not allowBoth and not sandScores and not targets and not slotPoint and #autoPlay.candidates > 1500
 	local searchStart = os.clock()
 	local candidateList = autoPlay.candidates
+	local room = checkPath and flexible and (planSupport or cluster.nextBuff) and autoPlay.formationRoom(cluster, candidateList, occupied, radius, cut, spans, not targets and anchor, inner)
+	local bestDepth = 0
 	local wantKind = (not allowBoth) and (wantHill and "hill" or "ground") or nil
 	local fullList = wantKind and autoPlay.kindIndex(wantKind) or nil
 	local centers, reachBase = nil, nil
@@ -13206,6 +13355,13 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 		end
 		centers = merged
 		reachBase = math.max(reachBase, cluster.allyReach or 10)
+	end
+	if centers and joinTeam and #cluster.peers > 0 then
+		centers = table.clone(centers)
+		for _, peer in ipairs(cluster.peers) do
+			table.insert(centers, peer.pos)
+		end
+		reachBase = math.max(reachBase, cluster.reach)
 	end
 	if centers and buffAura then
 		local merged = table.clone(centers)
@@ -13231,7 +13387,7 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 	end
 	autoPlay.searchScanned = kindList and #kindList or #candidateList
 	for pass = 1, nearOnly and 2 or 1 do
-		if pass == 2 and bestIndex then
+		if pass == 2 and bestIndex and (not smart or bestScore > -40000) and not (seedTeam and bestTier < 1) then
 			break
 		end
 		for step = 1, kindList and #kindList or #candidateList do
@@ -13244,6 +13400,7 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 			end
 			if kindOk and spotIsFree(candidate, radius, occupied) and not autoPlay.griffin.blocks(candidate) then
 				local score
+				local tier, count, outside, depth = 0, 0, false, 0
 				if slotPoint then
 					score = -flat(candidate.pos, slotPoint) - autoPlay.pathDist(candidate) * 0.5 - autoPlay.seatLean(candidate.pos, slotPoint, seatOffset)
 				elseif targets then
@@ -13253,7 +13410,7 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 					end
 					score = -nearest
 					if laneMasks then
-						local laneScore = (laneMasks[index] or 0) > 0 and autoPlay.laneCoverScore(laneDepths and laneDepths[index], laneScoreTargets, laneLoad, candidate.pos) or nil
+						local laneScore = (laneMasks[index] or 0) > 0 and autoPlay.laneCoverScore(laneDepths and laneDepths[index], laneScoreTargets, laneLoad, candidate.pos, smart) or nil
 						score = laneScore or (-100000 - nearest)
 					end
 				elseif anchor then
@@ -13264,10 +13421,11 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 						score = -math.abs(distance - inner)
 					end
 					local lean = autoPlay.seatLean(candidate.pos, anchor, seatOffset)
+					outside = distance < inner or (distance > outer and not followTeam)
 					if distance < inner then
 						score -= 100000 + (inner - distance) * 10
 						lean *= 10
-					elseif distance > outer then
+					elseif distance > outer and not followTeam then
 						score -= 100000 + (distance - outer) * 10
 						lean *= 10
 					end
@@ -13284,7 +13442,7 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 					end
 				end
 				if allowBoth and not farm and not isBuff and candidate.kind ~= "hill" then
-					score -= 1e7
+					score -= smart and 3 or 1e7
 				elseif allowBoth and farm and candidate.kind == "hill" then
 					score -= 50000
 				end
@@ -13304,7 +13462,57 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 						score -= 1000 + nearest
 					end
 				end
-				if cluster and cluster.allies and (not laneMasks or not cluster.soft) then
+				if smart then
+					local fit
+					fit, count = autoPlay.formationFit(candidate.pos, cluster)
+					if checkPath then
+						local span = spans[index]
+						if not span then
+							span = autoPlay.pathSpan(candidate.pos, pathReach, cut)
+							spans[index] = span
+						end
+						depth = math.min(span / pathReach, 4)
+					end
+					if joinTeam then
+						tier = count
+						score = math.clamp(score, -200, 0) * 0.2 + fit
+					elseif not isBuff then
+						if checkPath then
+							if depth <= 0 then
+								score -= 300000
+							elseif flexible then
+								score += math.min(depth, 1.25) * 12 + math.max(depth - 1.25, 0) * 3 + math.max(depth - 2, 0) * 10
+								if seekBuff and count > 0 and depth >= 1 and (not outside or flat(candidate.pos, anchor) > outer) then
+									tier = 1
+									if outside then
+										score = depth * 10 - math.min(25, flat(candidate.pos, anchor) - outer)
+									end
+									score += math.min(count, 4) * 6
+								end
+							else
+								score += depth * (targets and 4 or 13)
+							end
+						end
+						score += fit * (laneMasks and 12 or 1)
+					end
+					if room and (not outside or (seedTeam and flat(candidate.pos, anchor) > outer)) then
+						local available = room(candidate.pos)
+						if seedTeam and outside and available > 0 then
+							score = -flat(candidate.pos, anchor)
+						end
+						score += available * (planSupport and 6 or 4)
+						if seedTeam then
+							score += depth * 8
+							if available > 0 and (not joinTeam or fit > 0) then
+								tier = 1
+							end
+						end
+					end
+					if outside and joinTeam then
+						tier = -1
+						score -= 100000 + math.abs(flat(candidate.pos, anchor) - inner)
+					end
+				elseif cluster and cluster.allies and (not laneMasks or not cluster.soft) then
 					local covered, nearestAlly = 0, math.huge
 					for _, pos in ipairs(cluster.allies) do
 						local gap = flat(candidate.pos, pos)
@@ -13324,22 +13532,35 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 					for _, pos in ipairs(buffAura) do
 						nearestAura = math.min(nearestAura, flat(candidate.pos, pos))
 					end
-					score -= nearestAura * 40
+					score -= nearestAura * (seedTeam and 2 or joinTeam and 4 or 40)
 				end
-				if not bestScore or score > bestScore then
-					bestIndex, bestScore = index, score
+				local wins = not bestScore or tier > bestTier or (tier == bestTier and score > bestScore)
+				if not wins and smart and tier == bestTier and score == bestScore then
+					wins = autoPlay.beforeSpot(candidate.pos, candidateList[bestIndex].pos)
+				end
+				if wins then
+					bestIndex, bestScore, bestTier, bestCount, bestDepth = index, score, tier, count, depth
 				end
 			end
 		end
 	end
-	if bestIndex and bestScore > -40000 then
+	if bestIndex and bestScore > -40000 and not (seedTeam and not joinTeam and bestTier < 1 and reach and reach < 70) then
 		break
 	end
 	end
 	autoPlay.searchTime = os.clock() - searchStart
 	local chosen = bestIndex and candidateList[bestIndex] or nil
-	if chosen and autoPlay.building and allowBoth and not farm and not isBuff and chosen.kind ~= "hill" then
+	if chosen and not smart and autoPlay.building and allowBoth and not farm and not isBuff and chosen.kind ~= "hill" then
 		return nil
+	end
+	if chosen and smart then
+		local text = isBuff and string.format("attackers in range: %d/%d", bestCount, #cluster.allies) or string.format("buffs in range: %d", bestCount)
+		if seedTeam then
+			text = "support first, planning room for attackers"
+		elseif seekBuff and checkPath then
+			text ..= string.format(" | path span %.1f", bestDepth * pathReach)
+		end
+		autoPlay.formationNote = unitName(unitId) .. " | " .. text
 	end
 	if chosen and laneMasks and not isBuff then
 		local _, covered, total = autoPlay.laneCoverScore(laneDepths and laneDepths[bestIndex], laneScoreTargets, laneLoad, chosen.pos)
@@ -13557,7 +13778,7 @@ end
 
 function autoPlay.teamSpots()
 	LPH_ATTRIBUTES(VM(NONE))
-	local attack, buffs = {}, {}
+	local attack, buffs, damage = {}, {}, {}
 	for _, model in ipairs(unitModels()) do
 		local id = modelUnitId(model)
 		if type(id) == "string" and not isFarm(id) and not string.find(id, "^swordsmith_") and not autoPlay.griffin.isFood(model) then
@@ -13566,15 +13787,82 @@ function autoPlay.teamSpots()
 			end)
 			if ok then
 				if buffLoop.isBuffUnit(id) then
-					table.insert(buffs, { pos = pivot, reach = buffLoop.reach(id) })
+					local base = buffLoop.baseId(id)
+					local skill = buffLoop.skillInfo(buffLoop.scriptedUnits[base] or (unitData(base) or {}).active_attack)
+					table.insert(buffs, { pos = pivot, reach = buffLoop.reach(base), id = base, flag = skill and skill.flag, types = skill and skill.types })
 				else
 					table.insert(attack, pivot)
+					damage[#attack] = (unitData(buffLoop.baseId(id)) or {}).damage_type
 				end
 			end
 		end
 	end
-	return attack, buffs
+	return attack, buffs, damage
 end
+
+function autoPlay.formationFor(unitId, support, attackers, buffs, damage)
+	LPH_ATTRIBUTES(VM(NONE))
+	local function matches(types, kind)
+		return not types or not next(types) or (kind ~= "magic" and kind ~= "physical") or types[kind] == true
+	end
+	local base = buffLoop.baseId(unitId)
+	local info = unitData(base) or {}
+	local plan = { smart = true, support = support, allies = {}, radii = {}, peers = {}, allyReach = 0 }
+	if support then
+		local skill = buffLoop.skillInfo(buffLoop.scriptedUnits[base] or info.active_attack)
+		plan.types = skill and skill.types
+		plan.reach = buffLoop.reach(base)
+		plan.allyReach = plan.reach
+		for i, pos in ipairs(attackers) do
+			if matches(skill and skill.types, damage[i]) then
+				table.insert(plan.allies, pos)
+				table.insert(plan.radii, plan.reach)
+			end
+		end
+		for _, buff in ipairs(buffs) do
+			if buff.id == base or (skill and skill.flag and buff.flag == skill.flag) then
+				table.insert(plan.peers, buff)
+			end
+		end
+		if #plan.peers == 0 then
+			plan.peers = buffs
+		end
+	else
+		for _, buff in ipairs(buffs) do
+			if matches(buff.types, info.damage_type) then
+				table.insert(plan.allies, buff.pos)
+				table.insert(plan.radii, buff.reach)
+				plan.allyReach = math.max(plan.allyReach, buff.reach)
+			end
+		end
+	end
+	if support or #plan.allies == 0 then
+		plan.attackers = attackers
+		for _, entry in ipairs(autoPlay.team or {}) do
+			local id = entry.unitId
+			if id and tonumber(entry.slot) and tonumber(entry.slot) <= 6 and not autoPlay.placeWithFarms(id) and buffLoop.isBuffUnit(id) ~= support then
+				local cfg = slotConfig(entry.slot)
+				local future = unitData(id) or {}
+				local futureRange = tonumber(future.range)
+				local futureSkill = not support and buffLoop.skillInfo(buffLoop.scriptedUnits[buffLoop.baseId(id)] or future.active_attack)
+				local compatible = support and futureRange and futureRange > 0 and matches(plan.types, future.damage_type) or not support and matches(futureSkill and futureSkill.types, info.damage_type)
+				if cfg.place ~= false and compatible and not autoPlay.slotPathPct(id) then
+					local hill, either = autoPlay.spotKinds(id)
+					plan.nextKind = not either and (hill and "hill" or "ground") or nil
+					plan.nextRadius = tonumber(future.override_hitbox_radius) or 1.87
+					if support then
+						plan.nextRange = futureRange * 0.9
+					else
+						plan.nextBuff = buffLoop.reach(id)
+					end
+					break
+				end
+			end
+		end
+	end
+	return plan
+end
+
 
 autoPlay.ccNames = { slow = "slow", stun = "stun", haki_stun = "stun", freeze = "freeze", rukia_bankai_freeze = "freeze", taunt = "taunt", knockback = "knockback", bleed = "bleed", power_bleed = "bleed" }
 autoPlay.ccCache = {}
@@ -20815,7 +21103,9 @@ local function autoPlayTick()
 		return 0.3
 	end
 	local cluster = nil
-	if buffLoop.isBuffUnit(entry.unitId) then
+	local isSupport = buffLoop.isBuffUnit(entry.unitId)
+	local smart = hub.settings.smartPlacement ~= false and not autoPlay.slotPathPct(entry.unitId) and not autoPlay.placeWithFarms(entry.unitId)
+	if isSupport and not smart then
 		cluster = {}
 		for _, model in ipairs(unitModels()) do
 			if modelUnitId(model) == entry.unitId and not autoPlay.griffin.isFood(model) then
@@ -20829,13 +21119,15 @@ local function autoPlayTick()
 		end
 	end
 	local spread = nil
-	if not cluster and autoPlay.spreadOn(slotConfig(entry.slot), entry.unitId) then
+	if not isSupport and autoPlay.spreadOn(slotConfig(entry.slot), entry.unitId) then
 		spread = autoPlay.spreadPlan(entry)
 	end
 	if not isFarm(entry.unitId) and not autoPlay.slotPathPct(entry.unitId) then
-		local okTeam, attackSpots, buffSpots = pcall(autoPlay.teamSpots)
+		local okTeam, attackSpots, buffSpots, damage = pcall(autoPlay.teamSpots)
 		if okTeam then
-			if cluster then
+			if smart and not spread then
+				cluster = autoPlay.formationFor(entry.unitId, isSupport, attackSpots, buffSpots, damage)
+			elseif cluster then
 				if #attackSpots > 0 then
 					cluster.allies = attackSpots
 					cluster.allyReach = buffLoop.reach(entry.unitId)
@@ -20854,7 +21146,8 @@ local function autoPlayTick()
 	end
 	autoPlay.state = "Finding a spot for " .. unitName(entry.unitId)
 	local killList = type(hub.settings.farmKillSlots) == "table" and hub.settings.farmKillSlots or {}
-	local spot = bestSpot(entry.unitId, cluster, buffLoop.isBuffUnit(entry.unitId), spread, entry.slot < 100 and table.find(killList, "Slot " .. tostring(entry.slot)) ~= nil)
+	autoPlay.formationNote = nil
+	local spot = bestSpot(entry.unitId, cluster, isSupport, spread, entry.slot < 100 and table.find(killList, "Slot " .. tostring(entry.slot)) ~= nil)
 	if not spot then
 		autoPlay.placePause = os.clock() + math.clamp(autoPlay.searchTime or 0, 1, 3)
 		if autoPlay.building then
@@ -22082,6 +22375,9 @@ local function autoPlayStatusText()
 		"Spot: " .. spotMode .. ", " .. tostring(#autoPlay.candidates) .. " places found" .. (autoPlay.searchTime and string.format(", search %.1fs", autoPlay.searchTime) or ""),
 		"Placed: " .. tostring(autoPlay.placed) .. " | Upgrades: " .. tostring(autoPlay.upgraded) .. seatNote,
 	}
+	if autoPlay.formationNote and hub.settings.smartPlacement ~= false then
+		table.insert(lines, "Last plan: " .. autoPlay.formationNote)
+	end
 	if gameState() and (autoPlay.laneCount or 1) > 1 then
 		local okLoad, load = pcall(autoPlay.laneLoad)
 		local parts = {}
@@ -31804,6 +32100,9 @@ function hub.kai.bag()
 	end)
 	local okSkins = pcall(function()
 		local items = require(ReplicatedStorage.src.Data.Items)
+		if type(items) ~= "table" or next(items) == nil then
+			error("item data not loaded")
+		end
 		for _, entry in pairs(session.inventory.inventory_profile_data.unique_items) do
 			local data = type(entry) == "table" and items[entry.item_id]
 			if type(data) == "table" and data.item_group == "Skins" then
@@ -32883,7 +33182,7 @@ function hub.webhook.build(test, info)
 	return payload
 end
 
-function hub.webhook.post(payload)
+function hub.webhook.post(payload, needOn)
 	local url = tostring(hub.settings.webhookUrl or "")
 	if not hub.webhook.validUrl(url) then
 		hub.webhook.setState("Invalid URL")
@@ -32897,10 +33196,14 @@ function hub.webhook.post(payload)
 	local body = HttpService:JSONEncode(payload)
 	local code = nil
 	for attempt = 1, 6 do
+		if not hub.alive then
+			return false
+		end
+		if needOn and not hub.settings.webhookOn then
+			hub.webhook.setState("Off")
+			return false
+		end
 		if attempt > 1 then
-			if not hub.alive then
-				return false
-			end
 			if tostring(hub.settings.webhookUrl or "") ~= url then
 				hub.webhook.setState("Cancelled (URL changed)")
 				return false
@@ -33066,7 +33369,7 @@ function hub.webhook.onFinish()
 		info.stats = hub.webhook.stats()
 	end
 	if hub.alive then
-		local sent = hub.webhook.post(hub.webhook.build(false, info))
+		local sent = hub.webhook.post(hub.webhook.build(false, info), true)
 		if sent and info.chestLoot then
 			setFlag("dungeonChestLoot", {})
 		end
@@ -33119,7 +33422,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "8594e826bfeca37a6ecf0b77629435478b48268b7e440e5c",
-		VERSION = "v467",
+		VERSION = "v470",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -37228,6 +37531,16 @@ local function buildUi()
 		end,
 	})
 	autoPlayLeft:Toggle({
+		Name = "Smart Placement (Paths + Buffs)",
+		Default = hub.settings.smartPlacement ~= false,
+		Callback = function(value)
+			if not ui.suppress then
+				setFlag("smartPlacement", value)
+				autoPlay.formationNote = nil
+			end
+		end,
+	})
+	autoPlayLeft:Toggle({
 		Name = "Place All Units First",
 		Default = hub.settings.placeAllFirst ~= false,
 		Callback = function(value)
@@ -40073,7 +40386,10 @@ function hub.destroy()
 	hub.alive = false
 	if hub.saveQueued or hub.saveDirty then
 		hub.saveQueued = false
-		pcall(hub.configWrite)
+		local okWrite, wrote = pcall(hub.configWrite)
+		if not (okWrite and wrote) then
+			pcall(genv.OrderHubNotify, "Settings could not be saved on close (config file write failed).", 8)
+		end
 	end
 	genv.AnimeAdventureHandler = nil
 	genv.AnimeAdventureRecorder3 = nil
