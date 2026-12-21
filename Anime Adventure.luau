@@ -4920,7 +4920,7 @@ local defaults = {
 	partyWeb = "",
 	partyWebLead = "",
 	partyTurn = "",
-	autoReconnect = false,
+	autoReconnect = true,
 	privateServerId = "",
 	spreadOffDefault = false,
 	autoSummon = false,
@@ -13300,7 +13300,7 @@ local function bestSpot(unitId, cluster, isBuff, spread, guard, byPath)
 	local targets = nil
 	local farmOwn = autoPlay.farmSpot()
 	local slotPct = autoPlay.slotPathPct(unitId)
-	local unitSpot = autoPlay.unitSpot(unitId)
+	local unitSpot = autoPlay.unitSpot(unitId) or (autoPlay.fusionSpot and autoPlay.fusionSpot(unitId))
 	if unitSpot then
 		guard, spread, cluster, slotPct = false, nil, nil, nil
 	end
@@ -18649,6 +18649,84 @@ end
 
 autoPlay.smart = {}
 
+function autoPlay.fusionInfo(unitId)
+	LPH_ATTRIBUTES(VM(NONE))
+	autoPlay.fusionCache = autoPlay.fusionCache or {}
+	local key = tostring(unitId)
+	local cached = autoPlay.fusionCache[key]
+	if cached ~= nil then
+		return cached or nil
+	end
+	local result = false
+	pcall(function()
+		local info = unitData(unitId)
+		local attacks = require(ReplicatedStorage.src.Data.Attacks)
+		for index, up in ipairs(type(info) == "table" and type(info.upgrade) == "table" and info.upgrade or {}) do
+			local attackId = type(up) == "table" and up.active_attack or nil
+			local attack = type(attackId) == "string" and attacks[attackId] or nil
+			local aoe = type(attack) == "table" and type(attack.aoe) == "table" and (attack.aoe[1] or attack.aoe["1"]) or nil
+			if type(aoe) == "table" and type(aoe.specific_unit) == "string" and string.find(tostring(aoe.special_aoe_ability or attackId), "fusion", 1, true) then
+				result = { partner = aoe.specific_unit, level = index }
+				break
+			end
+		end
+	end)
+	autoPlay.fusionCache[key] = result
+	return result or nil
+end
+
+function autoPlay.fusionPartner(unitId)
+	LPH_ATTRIBUTES(VM(NONE))
+	local fuse = autoPlay.fusionInfo(unitId)
+	if not fuse then
+		return nil, nil
+	end
+	local found, best = nil, -1
+	for _, model in ipairs(unitModels()) do
+		if modelUnitId(model) == fuse.partner and not isSummon(model) then
+			local level = modelLevel(model) or 0
+			if level > best then
+				found, best = model, level
+			end
+		end
+	end
+	return found, found and best or nil
+end
+
+function autoPlay.fusionSpot(unitId)
+	LPH_ATTRIBUTES(VM(NONE))
+	local model = autoPlay.fusionPartner(unitId)
+	if not model then
+		return nil
+	end
+	local ok, pos = pcall(function()
+		return model:GetPivot().Position
+	end)
+	return ok and pos or nil
+end
+
+function autoPlay.fusionMult(unitId, level)
+	LPH_ATTRIBUTES(VM(NONE))
+	local fuse = autoPlay.fusionInfo(unitId)
+	if not fuse then
+		return 1
+	end
+	local _, partnerLevel = autoPlay.fusionPartner(unitId)
+	if partnerLevel == nil then
+		return 1
+	end
+	local partnerFuse = autoPlay.fusionInfo(fuse.partner)
+	local partnerReady = partnerFuse ~= nil and partnerLevel >= partnerFuse.level
+	local nextLevel = (tonumber(level) or 0) + 1
+	if nextLevel > fuse.level then
+		return partnerReady and 1 or 0.2
+	end
+	if nextLevel == fuse.level then
+		return partnerReady and 4 or 1.5
+	end
+	return partnerReady and 1.5 or 1
+end
+
 function autoPlay.smart.farmAt(unitId, level)
 	LPH_ATTRIBUTES(VM(NONE))
 	local info = unitData(unitId)
@@ -18864,7 +18942,7 @@ function autoPlay.smart.pick(entries, ctx)
 						local live = s.liveMult(entry.unitId, model)
 						local gain = nil
 						if (now.known or after.known) and not support then
-							gain = math.max((after.worth - now.worth) * live, now.worth * live * 0.05, 0.01)
+							gain = math.max((after.worth - now.worth) * live, now.worth * live * 0.05, 0.01) * autoPlay.fusionMult(entry.unitId, level)
 						end
 						local farmGain = nil
 						if farm then
@@ -21268,7 +21346,7 @@ local function autoPlayTick()
 	end
 	local cluster = nil
 	local isSupport = buffLoop.isBuffUnit(entry.unitId)
-	local ownSpot = autoPlay.unitSpot(entry.unitId) ~= nil
+	local ownSpot = (autoPlay.unitSpot(entry.unitId) or (autoPlay.fusionSpot and autoPlay.fusionSpot(entry.unitId))) ~= nil
 	local smart = hub.settings.smartPlacement ~= false and not ownSpot and not autoPlay.slotPathPct(entry.unitId) and not autoPlay.placeWithFarms(entry.unitId)
 	if isSupport and not smart and not ownSpot then
 		cluster = {}
@@ -33470,39 +33548,67 @@ function hub.autoExec.source()
 		"local env = getgenv and getgenv() or _G",
 		hub.kai.on and hub.kai.carry() or "",
 		"local players = game:GetService(\"Players\")",
-		"local watching = false",
-		"local function watchErrors()",
-		"\tif watching then return end",
-		"\twatching = true",
-		"\ttask.spawn(function()",
-		"\t\tlocal gs = game:GetService(\"GuiService\")",
-		"\t\tlocal going = false",
-		"\t\tlocal function go()",
-		"\t\t\tif going then return end",
-		"\t\t\tgoing = true",
-		"\t\t\ttask.wait(5)",
-		"\t\t\twhile true do",
-		"\t\t\t\tpcall(function() game:GetService(\"TeleportService\"):Teleport(" .. tostring(hub.reconnect and hub.reconnect.lobby or 8304191830) .. ", players.LocalPlayer) end)",
-		"\t\t\t\ttask.wait(15)",
-		"\t\t\tend",
-		"\t\tend",
-		"\t\tpcall(function() gs.ErrorMessageChanged:Connect(function() if gs:GetErrorMessage() ~= \"\" then task.spawn(go) end end) end)",
-		"\t\tpcall(function() if gs:GetErrorMessage() ~= \"\" then task.spawn(go) end end)",
-		"\tend)",
-		"end",
-		hub.settings.autoReconnect and "watchErrors()" or "",
-		"repeat task.wait() until game:IsLoaded()",
+		"local reconnect = " .. tostring(hub.settings.autoReconnect == true),
 		"while not players.LocalPlayer do task.wait() end",
 		"local enabled = true",
 		"pcall(function()",
 		"\tlocal data = game:GetService(\"HttpService\"):JSONDecode(readfile(\"Order Hub/Anime Adventure/configs/\" .. players.LocalPlayer.Name .. \".json\"))",
 		"\tif type(data) == \"table\" and type(data.settings) == \"table\" and data.settings.autoExec == false then enabled = false end",
-		"\tif type(data) == \"table\" and type(data.settings) == \"table\" and data.settings.autoReconnect == true then watchErrors() end",
+		"\tif type(data) == \"table\" and type(data.settings) == \"table\" and type(data.settings.autoReconnect) == \"boolean\" then reconnect = data.settings.autoReconnect end",
 		"end)",
-		hub.kai.on and "enabled = true" or "",
+		hub.kai.on and "enabled, reconnect = true, true" or "",
 		"if not enabled then return end",
 		"if env.OrderHubAutoExecJob == game.JobId then return end",
 		"env.OrderHubAutoExecJob = game.JobId",
+		[=[
+if reconnect then
+	local stopped = false
+	local function stop()
+		stopped = true
+	end
+	env.OrderHubStopEarlyReconnect = stop
+	task.spawn(function()
+		local service = game:GetService("TeleportService")
+		local function disconnected()
+			local ok, message = pcall(function()
+				return game:GetService("GuiService"):GetErrorMessage()
+			end)
+			if ok and type(message) == "string" and message ~= "" then return true end
+			local found, visible = pcall(function()
+				local root = game:GetService("CoreGui"):FindFirstChild("RobloxPromptGui")
+				local overlay = root and root:FindFirstChild("promptOverlay")
+				local child = overlay and overlay:FindFirstChild("ErrorPrompt")
+				return child and child.Visible
+			end)
+			return found and visible
+		end
+		while not stopped and env.OrderHubStopEarlyReconnect == stop do
+			if disconnected() then
+				task.wait(8)
+				if stopped or env.OrderHubStopEarlyReconnect ~= stop then return end
+				if disconnected() then
+					local ok, last = pcall(function()
+						return service:GetTeleportSetting("OrderHubLobbyRetry")
+					end)
+					if ok and (not tonumber(last) or os.time() - tonumber(last) >= 120) then
+						local marked = pcall(function()
+							service:SetTeleportSetting("OrderHubLobbyRetry", os.time())
+						end)
+						if marked then
+							pcall(function()
+								service:Teleport(8304191830, players.LocalPlayer)
+							end)
+						end
+					end
+					return
+				end
+			end
+			task.wait(2)
+		end
+	end)
+end
+]=],
+		"repeat task.wait() until game:IsLoaded()",
 	}
 	local key = rawget(genv, "OrderHubKey") or rawget(genv, "script_key")
 	if type(key) == "string" and key:match("^[%w_]+$") and #key >= 16 then
@@ -34286,8 +34392,8 @@ end
 hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
-		TOKEN = "8594e826bfeca37a6ecf0b77629435478b48268b7e440e5c",
-		VERSION = "v478",
+		TOKEN = "",
+		VERSION = "v480",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -42188,6 +42294,109 @@ if not hub.alive then
 	return
 end
 loadConfig()
+hub.reconnect = { lobby = 8304191830, busy = false, handled = false }
+function hub.reconnect.read()
+	LPH_ATTRIBUTES(VM(NONE))
+	local ok, message = pcall(function()
+		return game:GetService("GuiService"):GetErrorMessage()
+	end)
+	local text = ok and type(message) == "string" and string.lower(message) or ""
+	local shown, prompt = pcall(function()
+		local root = game:GetService("CoreGui"):FindFirstChild("RobloxPromptGui")
+		local overlay = root and root:FindFirstChild("promptOverlay")
+		local child = overlay and overlay:FindFirstChild("ErrorPrompt")
+		if child and child.Visible then
+			local label = child:FindFirstChild("ErrorMessage", true)
+			if label and type(label.Text) == "string" then
+				text ..= " " .. string.lower(label.Text)
+			end
+			return true
+		end
+		return false
+	end)
+	if text == "" and not (shown and prompt) then
+		return nil
+	end
+	if string.find(text, "session refused", 1, true) or string.find(text, "auth error", 1, true) or string.find(text, "403", 1, true) then
+		return "session"
+	end
+	return text == "" and "prompt" or "disconnect"
+end
+
+function hub.reconnect.check()
+	LPH_ATTRIBUTES(VM(NONE))
+	local r = hub.reconnect
+	if not hub.alive or r.busy then
+		return
+	end
+	if not hub.settings.autoReconnect then
+		r.handled = false
+		return
+	end
+	local reason = r.read()
+	if not reason then
+		r.handled = false
+		return
+	end
+	if r.handled then
+		return
+	end
+	r.handled, r.busy, r.reason = true, true, reason
+	spawnThread(function()
+		for index, seconds in ipairs({ 8, 20, 45 }) do
+			task.wait(seconds)
+			if not hub.alive or not hub.settings.autoReconnect or genv.AnimeAdventureHub ~= hub then
+				r.handled = false
+				break
+			end
+			local current = r.read()
+			if not current then
+				r.handled = false
+				break
+			end
+			if current == "session" then
+				r.reason = current
+			end
+			if index > 1 and r.reason ~= "disconnect" then
+				break
+			end
+			local service = game:GetService("TeleportService")
+			local ok, last = pcall(function()
+				return service:GetTeleportSetting("OrderHubLobbyRetry")
+			end)
+			if index == 1 and ok and tonumber(last) and os.time() - tonumber(last) < 120 then
+				break
+			end
+			local marked = pcall(function()
+				service:SetTeleportSetting("OrderHubLobbyRetry", os.time())
+			end)
+			if r.reason == "session" and not (ok and marked) then
+				break
+			end
+			pcall(function()
+				service:Teleport(r.lobby, LocalPlayer)
+			end)
+			if r.reason ~= "disconnect" then
+				break
+			end
+		end
+		r.busy = false
+	end)
+end
+
+if genv.OrderHubStopEarlyReconnect then
+	pcall(genv.OrderHubStopEarlyReconnect)
+	genv.OrderHubStopEarlyReconnect = nil
+end
+pcall(function()
+	connect(game:GetService("GuiService").ErrorMessageChanged, hub.reconnect.check)
+end)
+spawnThread(function()
+	while hub.alive do
+		pcall(hub.reconnect.check)
+		task.wait(2)
+	end
+end)
 if not hub.configBad then
 	saveConfig()
 end
@@ -42299,59 +42508,6 @@ pcall(function()
 end)
 connect(LocalPlayer.Idled, hub.afkHandler)
 pcall(antiAfkNudge)
-hub.reconnect = { lobby = 8304191830, busy = false }
-function hub.reconnect.start(reason)
-	LPH_ATTRIBUTES(VM(NONE))
-	if not hub.settings.autoReconnect or hub.reconnect.busy or genv.OrderHubReconnecting == game.JobId then
-		return
-	end
-	genv.OrderHubReconnecting = game.JobId
-	hub.reconnect.busy = true
-	hub.reconnect.reason = tostring(reason or "")
-	spawnThread(function()
-		task.wait(5)
-		while hub.alive and hub.settings.autoReconnect do
-			pcall(function()
-				game:GetService("TeleportService"):Teleport(hub.reconnect.lobby, LocalPlayer)
-			end)
-			task.wait(15)
-		end
-		hub.reconnect.busy = false
-	end)
-end
-pcall(function()
-	local guiService = game:GetService("GuiService")
-	connect(guiService.ErrorMessageChanged, function()
-		local message = ""
-		pcall(function()
-			message = guiService:GetErrorMessage()
-		end)
-		if message ~= "" then
-			hub.reconnect.start(message)
-		end
-	end)
-end)
-pcall(function()
-	local overlay = game:GetService("CoreGui"):FindFirstChild("RobloxPromptGui")
-	overlay = overlay and overlay:FindFirstChild("promptOverlay")
-	if overlay then
-		connect(overlay.ChildAdded, function(child)
-			if child.Name == "ErrorPrompt" then
-				hub.reconnect.start("ErrorPrompt")
-			end
-		end)
-		if overlay:FindFirstChild("ErrorPrompt") then
-			hub.reconnect.start("ErrorPrompt already showing")
-		end
-	end
-	local message = ""
-	pcall(function()
-		message = game:GetService("GuiService"):GetErrorMessage()
-	end)
-	if message ~= "" then
-		hub.reconnect.start(message)
-	end
-end)
 connect(UserInputService.InputBegan, function(input, processed)
 	pcall(placement.onInput, input, processed)
 end)
