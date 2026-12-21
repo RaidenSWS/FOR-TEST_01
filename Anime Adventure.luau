@@ -4771,6 +4771,7 @@ local defaults = {
 	arenaTeacupUse = "Survival + Fights",
 	arenaBoostMinFloor = 0,
 	arenaSurvivalTeam = false,
+	arenaHostTurn = "",
 	arenaTeamWait = 60,
 	autoDailyChallenge = false,
 	challengeMode = "Solo",
@@ -5485,7 +5486,7 @@ hub.shareConfig = {
 	prefix = "OrderHubAA:",
 	prefix2 = "OrderHubAA2:",
 	alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
-	skip = { webhookUrl = true, webhookPing = true, webhookSession = true, webhookOn = true, rogueSeen = true, rogueSeenFull = true, rogueKinds = true, rogueEffects = true, rogueFlat = true, mapShapes = true, mapPickKey = true, dungeonHold = true, challengeSeen = true, challengeTry = true, challengeSkip = true, merchantSeen = true, merchantDone = true, customLevel = true, macro = true, playMacro = true, spreadOffDefault = true, buffLoopOnce = true, partyLeadRoster = true, partyWeb = true, partyWebLead = true, partyTurn = true, partyLastLeader = true, partyLeaderParty = true, partyLeaderGone = true, dungeonChestLoot = true, partyWasLead = true, partyLeftBehind = true, partyPickupSkip = true, partySelfUntil = true, mistyOnSaved = true, fpsRobloxCap = true, hideKey = true, killSwapQueue = true, arenaPauseAt = true, arenaResetAt = true },
+	skip = { webhookUrl = true, webhookPing = true, webhookSession = true, webhookOn = true, rogueSeen = true, rogueSeenFull = true, rogueKinds = true, rogueEffects = true, rogueFlat = true, mapShapes = true, mapPickKey = true, dungeonHold = true, challengeSeen = true, challengeTry = true, challengeSkip = true, merchantSeen = true, merchantDone = true, customLevel = true, macro = true, playMacro = true, spreadOffDefault = true, buffLoopOnce = true, partyLeadRoster = true, partyWeb = true, partyWebLead = true, partyTurn = true, arenaHostTurn = true, partyLastLeader = true, partyLeaderParty = true, partyLeaderGone = true, dungeonChestLoot = true, partyWasLead = true, partyLeftBehind = true, partyPickupSkip = true, partySelfUntil = true, mistyOnSaved = true, fpsRobloxCap = true, hideKey = true, killSwapQueue = true, arenaPauseAt = true, arenaResetAt = true },
 	slotDefaults = { place = true, max = 6, placeOrder = 0, upgradeTo = 15, skill = false, skillWave = 1, skillBossOnly = false, placeWave = 1, upgradeWave = 1, spread = "Off", sellWave = 0, target = "Default", sellMax = "Off" },
 }
 
@@ -6611,7 +6612,7 @@ function hub.macroShare.post(body)
 	local response, why = hub.http.call({
 		Url = hub.macroShare.URL,
 		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json", ["X-OH-Token"] = hub.dash.TOKEN },
+		Headers = { ["Content-Type"] = "application/json", ["X-OH-Token"] = hub.dash.token() or "" },
 		Body = encoded,
 	}, hub.macroShare.TIMEOUT, hub.http.LIMIT + 1)
 	if not response then
@@ -13747,11 +13748,12 @@ function hub.slotUpgrade()
 		local slot = slots[uuid]
 		local config = slot and slotConfig(slot) or { priority = 9, upgradeTo = 99 }
 		local level = modelLevel(model)
+		local focused = hub.settings.focusFarm == true and not autoPlay.farmPlan.lastWave() and not autoPlay.waveReached("sellFarmWave") and modelUnitId(model) ~= nil and isFarm(modelUnitId(model))
 		local goal = slot and autoPlay.goalFor(config, model, copies[uuid]) or (tonumber(config.upgradeTo) or 99)
-		if level < goal and not (slot and autoPlay.upgradeLocked(config)) and (autoPlay.upgradeFails[model] or 0) < 3 then
+		if (focused or (level < goal and not (slot and autoPlay.upgradeLocked(config)))) and (autoPlay.upgradeFails[model] or 0) < 3 then
 			local cost = upgradeCost(model)
 			if type(cost) == "number" then
-				table.insert(options, { model = model, cost = cost, level = level, priority = tonumber(config.priority) or 9 })
+				table.insert(options, { model = model, cost = cost, level = level, priority = focused and -1 or tonumber(config.priority) or 9 })
 			end
 		end
 	end
@@ -13771,7 +13773,7 @@ function hub.slotUpgrade()
 	end
 	if hub.settings.sequentialUpgrade == false then
 		for _, option in ipairs(options) do
-			if option.cost <= myResource() then
+			if (pick.priority ~= -1 or option.priority == -1) and option.cost <= myResource() then
 				pick = option
 				break
 			end
@@ -16986,7 +16988,7 @@ end
 function hub.party.fixedName()
 	LPH_ATTRIBUTES(VM(NONE))
 	local name = tostring(hub.settings.partyLeader or "")
-	if name == "" or string.lower(name) == string.lower(LocalPlayer.Name) then
+	if hub.party.survivalTurns() or name == "" or string.lower(name) == string.lower(LocalPlayer.Name) then
 		return nil
 	end
 	return name
@@ -17263,11 +17265,11 @@ function hub.party.tryAccept(player)
 		return true
 	end
 	if not leader and party.rotateOn() then
-		local turn = tostring(hub.settings.partyTurn or "")
+		local turn = tostring(hub.settings[hub.party.turnField()] or "")
 		if string.lower(turn) == string.lower(LocalPlayer.Name) then
-			party.state = "Not accepting @" .. player.Name .. ": my turn to open portals"
+			party.state = "Not accepting @" .. player.Name .. ": my turn to host"
 		else
-			party.state = "Not accepting @" .. player.Name .. ": " .. (turn ~= "" and ("waiting for the invite of @" .. turn) or "choosing who opens portals")
+			party.state = "Not accepting @" .. player.Name .. ": " .. (turn ~= "" and ("waiting for the invite of @" .. turn) or "choosing the next host")
 		end
 		return false
 	end
@@ -17402,7 +17404,7 @@ function hub.partyNet.send()
 	local leader = tostring(hub.settings.partyLastLeader or "")
 	local encoded = nil
 	pcall(function()
-		encoded = HttpService:JSONEncode({ key = key, uid = LocalPlayer.UserId, name = LocalPlayer.Name, job = game.JobId, place = game.PlaceId, leader = leader, lead = hub.party.beatLead(), ps = hub.party.privateId(), roster = roster, portals = hub.party.rotateOn() and hub.party.portalCount() or (hub.arena and hub.arena.teamOn and hub.arena.teamOn() and hub.arena.teamKeys()) or nil })
+		encoded = HttpService:JSONEncode({ key = key, uid = LocalPlayer.UserId, name = LocalPlayer.Name, job = game.JobId, place = game.PlaceId, leader = leader, lead = hub.party.beatLead(), ps = hub.party.privateId(), roster = roster, portals = hub.party.rotateOn() and hub.party.turnCount() or nil })
 	end)
 	if not encoded then
 		return
@@ -17410,7 +17412,7 @@ function hub.partyNet.send()
 	local response = hub.http.call({
 		Url = net.URL,
 		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json", ["X-OH-Token"] = hub.dash.TOKEN },
+		Headers = { ["Content-Type"] = "application/json", ["X-OH-Token"] = hub.dash.token() or "" },
 		Body = encoded,
 	}, hub.cardShare.TIMEOUT, hub.http.LIMIT + 1)
 	local code = response and tonumber(response.StatusCode) or nil
@@ -17506,7 +17508,7 @@ function hub.party.beatTick()
 			end
 			party.beatFolder = true
 		end
-		writefile(party.beatPath(LocalPlayer.Name), HttpService:JSONEncode({ job = game.JobId, place = game.PlaceId, at = party.now(), portals = party.rotateOn() and party.portalCount() or nil, skeys = hub.arena and hub.arena.teamOn and hub.arena.teamOn() and hub.arena.teamKeys() or nil, leader = tostring(hub.settings.partyLastLeader or ""), lead = party.beatLead(), ps = party.privateId() }))
+		writefile(party.beatPath(LocalPlayer.Name), HttpService:JSONEncode({ job = game.JobId, place = game.PlaceId, at = party.now(), portals = party.rotateOn() and not party.survivalTurns() and party.portalCount() or nil, skeys = hub.arena and hub.arena.teamOn and hub.arena.teamOn() and hub.arena.teamKeys() or nil, leader = tostring(hub.settings.partyLastLeader or ""), lead = party.beatLead(), ps = party.privateId() }))
 	end)
 end
 
@@ -17549,9 +17551,24 @@ function hub.party.beatOf(name)
 	return data
 end
 
+function hub.party.survivalTurns()
+	LPH_ATTRIBUTES(VM(NONE))
+	return hub.arena ~= nil and hub.arena.teamOn ~= nil and hub.arena.teamOn()
+end
+
+function hub.party.turnField()
+	LPH_ATTRIBUTES(VM(NONE))
+	return hub.party.survivalTurns() and "arenaHostTurn" or "partyTurn"
+end
+
+function hub.party.turnLabel()
+	LPH_ATTRIBUTES(VM(NONE))
+	return hub.party.survivalTurns() and "Survival turn: " or "Portal turn: "
+end
+
 function hub.party.rotateOn()
 	LPH_ATTRIBUTES(VM(NONE))
-	return hub.settings.partyPortalRotate == true and hub.settings.autoNextPortal == true and #hub.party.pickedList() > 0
+	return hub.party.survivalTurns() or hub.settings.partyPortalRotate == true and hub.settings.autoNextPortal == true and #hub.party.pickedList() > 0
 end
 
 function hub.party.followOn()
@@ -17592,7 +17609,7 @@ end
 
 function hub.party.turnLead()
 	LPH_ATTRIBUTES(VM(NONE))
-	return hub.party.rotateOn() and string.lower(tostring(hub.settings.partyTurn or "")) == string.lower(LocalPlayer.Name)
+	return hub.party.rotateOn() and string.lower(tostring(hub.settings[hub.party.turnField()] or "")) == string.lower(LocalPlayer.Name)
 end
 
 function hub.party.beatLead()
@@ -17617,8 +17634,8 @@ function hub.party.setTurn(name)
 	local party = hub.party
 	name = tostring(name or "")
 	local mine = string.lower(name) == string.lower(LocalPlayer.Name)
-	if tostring(hub.settings.partyTurn or "") ~= name then
-		setFlag("partyTurn", name)
+	if tostring(hub.settings[hub.party.turnField()] or "") ~= name then
+		setFlag(hub.party.turnField(), name)
 	end
 	local leader = (name ~= "" and not mine) and name or ""
 	if tostring(hub.settings.partyLastLeader or "") ~= leader then
@@ -17647,12 +17664,12 @@ end
 function hub.party.turnLeave(why)
 	LPH_ATTRIBUTES(VM(NONE))
 	local party = hub.party
-	party.state = "Portal turn: " .. why
+	party.state = hub.party.turnLabel() .. why
 	if os.clock() < (party.rotateLeaveAt or 0) then
 		return
 	end
 	party.rotateLeaveAt = os.clock() + 10
-	setStatus("Portal turn: " .. why)
+	setStatus(hub.party.turnLabel() .. why)
 	task.spawn(function()
 		invoke("party_leave")
 	end)
@@ -17700,7 +17717,22 @@ function hub.party.turnPlan(inParty, others, owner, ownerPlayer)
 	local me = LocalPlayer.Name
 	local myKey = string.lower(me)
 	local ring = party.ring()
-	local mine = party.portalCount()
+	local survival = party.survivalTurns()
+	if survival and #ring > 4 then
+		party.rotateNote = "Survival supports four players. Select up to three teammates"
+		return "hold"
+	end
+	local mine = party.turnCount()
+	local resource = survival and "Survival runs" or "portals"
+	if survival and mine == nil then
+		party.zeroSince = nil
+		local info = hub.arena.info()
+		if info and info.survival == false then
+			return "normal"
+		end
+		party.rotateNote = "waiting for Survival data"
+		return "hold"
+	end
 	local counts = { [myKey] = mine }
 	local beats = {}
 	for _, name in ipairs(ring) do
@@ -17708,14 +17740,26 @@ function hub.party.turnPlan(inParty, others, owner, ownerPlayer)
 		if key ~= myKey then
 			local beat = party.turnBeat(name)
 			beats[key] = beat
-			if beat and tonumber(beat.portals) then
-				counts[key] = tonumber(beat.portals)
+			local count = beat and tonumber(beat.portals)
+			if survival and beat and not beat.net then
+				count = tonumber(beat.skeys)
+			end
+			if count then
+				counts[key] = count
 			end
 		end
 	end
 	party.rotateCounts = counts
-	local turn = tostring(hub.settings.partyTurn or "")
+	local turn = tostring(hub.settings[hub.party.turnField()] or "")
 	local turnKey = string.lower(turn)
+	if survival and turn ~= "" and turnKey ~= myKey and not table.find(ring, turn) and not party.names()[turnKey] then
+		party.setTurn("")
+		return "hold"
+	end
+	if survival and turn == "" and inParty and owner and mine > 0 and not party.claimedBy(ring) then
+		party.setTurn(me)
+		return "hold"
+	end
 	if turnKey == myKey then
 		local rival = party.claimedBy(ring)
 		local function followers(name)
@@ -17740,14 +17784,26 @@ function hub.party.turnPlan(inParty, others, owner, ownerPlayer)
 			return "hold"
 		end
 		local busy = hub.joining or now < (hub.portal.nextOpen or 0) or now - (party.arrivedAt or 0) < 15
-		local okLobby, roomLobby = pcall(hub.portal.lobby)
+		if survival then
+			busy = hub.joining or now - (party.arrivedAt or 0) < 15 or now < (hub.arena.nextOpen or 0)
+		end
+		local okLobby, roomLobby = pcall(survival and hub.arena.room or hub.portal.lobby)
 		if okLobby and roomLobby then
 			busy = true
+		end
+		if survival and mine == 0 and busy then
+			party.zeroSince = nil
+			party.rotateNote = "checking remaining Survival runs"
+			return "hold"
 		end
 		if mine == 0 and not busy then
 			party.zeroSince = party.zeroSince or now
 		else
 			party.zeroSince = nil
+		end
+		if survival and party.zeroSince and now - party.zeroSince < 8 then
+			party.rotateNote = "confirming zero Survival runs"
+			return "hold"
 		end
 		if party.zeroSince and now - party.zeroSince >= 8 then
 			local start = table.find(ring, me) or 1
@@ -17762,13 +17818,17 @@ function hub.party.turnPlan(inParty, others, owner, ownerPlayer)
 			end
 			if target then
 				party.setTurn(target)
-				party.rotateNote = "my portals are used up, @" .. target .. " opens next"
-				setStatus("Portal turn: my portals are used up, @" .. target .. " opens next")
+				party.rotateNote = "my " .. resource .. " are used up, @" .. target .. " opens next"
+				setStatus(party.turnLabel() .. "my " .. resource .. " are used up, @" .. target .. " opens next")
 				return "hold"
 			end
-			party.rotateNote = "my portals are used up and nobody else has one, keeping the party"
+			if survival then
+				party.rotateNote = "no available Survival host, waiting for runs or teammates"
+				return "hold"
+			end
+			party.rotateNote = "no " .. resource .. " available, keeping the party"
 		else
-			party.rotateNote = "my turn to open" .. (mine and (" (" .. mine .. " portals)") or "")
+			party.rotateNote = "my turn to open" .. (mine and (" (" .. mine .. " " .. resource .. ")") or "")
 		end
 		if inParty and not owner then
 			party.turnLeave("my turn to open, leaving to make my own party")
@@ -17782,10 +17842,10 @@ function hub.party.turnPlan(inParty, others, owner, ownerPlayer)
 		if beat then
 			party.turnLostSince = nil
 			if beat.lead ~= true then
-				if string.lower(tostring(beat.leader or "")) == myKey then
+				if (not survival or mine > 0) and string.lower(tostring(beat.leader or "")) == myKey then
 					party.setTurn(me)
 					party.rotateNote = "@" .. turn .. " handed me the turn"
-					setStatus("Portal turn: @" .. turn .. " handed me the turn")
+					setStatus(party.turnLabel() .. "@" .. turn .. " handed me the turn")
 					return "hold"
 				end
 				local holder = party.turnHolder(turn)
@@ -17804,7 +17864,7 @@ function hub.party.turnPlan(inParty, others, owner, ownerPlayer)
 				return "hold"
 			end
 			party.turnWaitSince = nil
-		elseif not here then
+		elseif not here or survival then
 			party.turnLostSince = party.turnLostSince or now
 			if now - party.turnLostSince >= 60 then
 				party.setTurn("")
@@ -17838,6 +17898,10 @@ function hub.party.turnPlan(inParty, others, owner, ownerPlayer)
 		return key == myKey or (beats[key] ~= nil and beats[key].place == 8304191830 and (party.turnSkip[key] or 0) <= now)
 	end
 	local pick = nil
+	if survival and inParty and not owner and ownerPlayer and ((counts[string.lower(ownerPlayer.Name)] or 0) > 0 or (not counts[string.lower(ownerPlayer.Name)] and now - party.arrivedAt < 15)) then
+		party.setTurn(ownerPlayer.Name)
+		return "hold"
+	end
 	for _, name in ipairs(ring) do
 		local key = string.lower(name)
 		if usable(key) and (counts[key] or 0) > 0 then
@@ -17857,7 +17921,7 @@ function hub.party.turnPlan(inParty, others, owner, ownerPlayer)
 	if pick and string.lower(pick) == myKey then
 		party.setTurn(me)
 		party.rotateNote = "I open first"
-		setStatus("Portal turn: I open first")
+		setStatus(party.turnLabel() .. "I open first")
 		return "hold"
 	end
 	party.turnWaitSince = party.turnWaitSince or now
@@ -17911,6 +17975,14 @@ function hub.party.setRotate(value, from)
 	end
 end
 
+function hub.party.turnCount()
+	LPH_ATTRIBUTES(VM(NONE))
+	if hub.party.survivalTurns() then
+		return hub.arena.teamKeys()
+	end
+	return hub.party.portalCount()
+end
+
 function hub.party.portalCount()
 	LPH_ATTRIBUTES(VM(NONE))
 	local party = hub.party
@@ -17935,7 +18007,7 @@ function hub.party.rotateText()
 		table.insert(parts, "@" .. key .. " " .. count)
 	end
 	table.sort(parts)
-	return "Portal turns: " .. (party.rotateNote or "waiting for portal counts") .. (#parts > 0 and (" | " .. table.concat(parts, ", ")) or "")
+	return party.turnLabel() .. (party.rotateNote or "waiting for counts") .. (#parts > 0 and (" | " .. table.concat(parts, ", ")) or "")
 end
 
 hub.party.NET_FROZEN_AFTER = 40
@@ -18172,9 +18244,9 @@ function hub.party.forgetLeader(why)
 	if tostring(hub.settings.partyLeaderParty or "") ~= "" then
 		setFlag("partyLeaderParty", "")
 	end
-	local turn = tostring(hub.settings.partyTurn or "")
+	local turn = tostring(hub.settings[hub.party.turnField()] or "")
 	if turn ~= "" and string.lower(turn) ~= string.lower(LocalPlayer.Name) then
-		setFlag("partyTurn", "")
+		setFlag(hub.party.turnField(), "")
 		party.turnSkip[string.lower(turn)] = os.clock() + 300
 	end
 	party.waitLeader = false
@@ -18255,7 +18327,7 @@ function hub.party.lobbyPlan(inParty, members)
 	party.rotateLead = false
 	party.rotateFollow = false
 	party.rotateHold = false
-	if party.selfOn() and not owner then
+	if party.selfOn() and not owner and not party.survivalTurns() then
 		party.role = "solo"
 		party.waitLeader = false
 		party.leaderNote = nil
@@ -18278,7 +18350,7 @@ function hub.party.lobbyPlan(inParty, members)
 		elseif turnRole == "follow" then
 			party.rotateFollow = true
 			follow = true
-		else
+		elseif turnRole ~= "normal" then
 			party.rotateHold = true
 			party.role = nil
 			party.waitLeader = false
@@ -18595,6 +18667,19 @@ end
 function hub.party.work()
 	LPH_ATTRIBUTES(VM(NONE))
 	local party = hub.party
+	local survival = party.survivalTurns()
+	if party.lastSurvival ~= survival then
+		party.lastSurvival = survival
+		party.turnSince, party.zeroSince, party.turnLostSince, party.turnWaitSince = nil, nil, nil, nil
+		party.turnSkip, party.rotateNote = {}, nil
+		party.rotateLead, party.rotateFollow, party.rotateHold = false, false, false
+		if not survival and tostring(hub.settings.arenaHostTurn or "") ~= "" then
+			if hub.settings.partyLastLeader == hub.settings.arenaHostTurn then
+				setFlag("partyLastLeader", "")
+			end
+			setFlag("arenaHostTurn", "")
+		end
+	end
 	local inParty = party.inParty()
 	local members = inParty and party.members() or {}
 	pcall(party.inviteTick)
@@ -19338,6 +19423,40 @@ function autoPlay.pathProgress(pos)
 	return value
 end
 
+function autoPlay.focusAction(entries, placeOrder, roomy, laneWait, upgrade)
+	LPH_ATTRIBUTES(VM(NONE))
+	local first, farm
+	for _, entry in ipairs(placeOrder) do
+		if roomy and entry.slot < 100 and #entry.models < entry.cap and not (laneWait and not entry.farm) and os.clock() >= (autoPlay.placeRest[entry.uuid] or 0) and os.clock() >= (autoPlay.placePause or 0) then
+			local action = { kind = "place", entry = entry, cost = entry.cost }
+			if entry.focusFarm then
+				action.why = "Focus Farm"
+				return action
+			end
+			first = first or action
+		end
+	end
+	if not upgrade then
+		return nil
+	end
+	for _, entry in ipairs(entries) do
+		if entry.focusFarm then
+			for _, model in ipairs(entry.models) do
+				if (autoPlay.upgradeFails[model] or 0) < 3 then
+					local cost = upgradeCost(model, entry.unitId)
+					if type(cost) == "number" and (not farm or cost < farm.cost) then
+						farm = { kind = "upgrade", entry = entry, model = model, cost = cost, level = modelLevel(model), why = "Focus Farm" }
+					end
+				end
+			end
+		end
+	end
+	if farm and first and hub.settings.placeAllFirst ~= false then
+		return first
+	end
+	return farm
+end
+
 local function nextAction()
 	LPH_ATTRIBUTES(VM(NONE))
 	local entries = {}
@@ -19512,7 +19631,7 @@ local function nextAction()
 	autoPlay.laneWaiting = false
 	local placeOrder = autoPlay.placeList(entries)
 	local okOrder, arenaOrder = pcall(hub.arena.placeOrder, entries)
-	if okOrder and arenaOrder then
+	if okOrder and arenaOrder and not focusFarm then
 		placeOrder = arenaOrder
 	end
 	local anySellMax = false
@@ -19522,6 +19641,12 @@ local function nextAction()
 		end
 	end
 	autoPlay.smartOn = false
+	if focusFarm and not lastWave and not autoPlay.waveReached("sellFarmWave") then
+		local focused = autoPlay.focusAction(entries, placeOrder, roomy, laneWait, hub.settings.autoPlayUpgrade or autoPlay.waveReached("upgradeAllWave"))
+		if focused then
+			return focused
+		end
+	end
 	if autoPlay.style() == "Smart AI" and not (okOrder and arenaOrder) and not holdOthers and not anySellMax and not autoPlay.waveReached("upgradeAllWave") and not autoPlay.griffin.active() then
 		autoPlay.smartOn = true
 		autoPlay.costMissing = nil
@@ -20978,11 +21103,14 @@ function autoPlay.waveSolo()
 	local lastWave = autoPlay.farmPlan.lastWave()
 	local money = myResource()
 	local pick, pickCost, pickId = nil, nil, nil
+	local focus = hub.settings.focusFarm and not lastWave and not sellFarm
 	for _, model in ipairs(unitModels()) do
 		local unitId = modelUnitId(model)
 		if unitId and not (lastWave and isFarm(unitId)) and (autoPlay.upgradeFails[model] or 0) < 3 then
 			local cost = upgradeCost(model, unitId)
-			if type(cost) == "number" and (not pick or (cost <= money and pickCost > money) or ((cost <= money) == (pickCost <= money) and cost < pickCost)) then
+			local preferred = focus and isFarm(unitId) or false
+			local current = focus and pickId and isFarm(pickId) or false
+			if type(cost) == "number" and (not pick or (preferred and not current) or (preferred == current and cost < pickCost)) then
 				pick, pickCost, pickId = model, cost, unitId
 			end
 		end
@@ -25801,9 +25929,9 @@ function hub.arena.target()
 	if mode == "Survival" then
 		local teamRole = info.survival and a.teamPlan(info) or nil
 		if teamRole == "host" then
-			return info.floor, "survival", "Survival team: my turn to host", false
-		elseif teamRole == "join" then
-			return info.floor, "survival", "Survival team: joining @" .. tostring(a.teamHost), false
+			return info.floor, "survival", "Survival team: " .. tostring(info.keys) .. " runs left", false
+		elseif teamRole == "wait" then
+			return nil, nil, hub.party.rotateNote or "waiting for the Survival host"
 		end
 		if info.survival and (tonumber(info.keys) or 0) > 0 then
 			return info.floor, "survival", "Survival", false
@@ -26067,7 +26195,7 @@ function hub.arena.teamMates()
 	local list = {}
 	for _, name in ipairs(hub.party.pickedList()) do
 		local beat = hub.party.alive(name)
-		local keys = beat and tonumber(beat.skeys or beat.portals)
+		local keys = beat and tonumber(beat.skeys or (beat.net and beat.portals))
 		if keys then
 			table.insert(list, { name = name, keys = keys, beat = beat })
 		end
@@ -26080,23 +26208,15 @@ function hub.arena.teamPlan(info)
 	local a = hub.arena
 	a.teamRole = nil
 	a.teamHost = nil
-	if not a.teamOn() or os.clock() < (a.teamGiveUpUntil or 0) then
+	if not a.teamOn() then
 		return nil
 	end
-	local list = a.teamMates()
-	table.insert(list, { name = LocalPlayer.Name, keys = tonumber(info and info.keys) or 0 })
-	table.sort(list, function(x, y)
-		return string.lower(x.name) < string.lower(y.name)
-	end)
-	a.teamList = list
-	for _, entry in ipairs(list) do
-		if entry.keys > 0 then
-			a.teamHost = entry.name
-			a.teamRole = string.lower(entry.name) == string.lower(LocalPlayer.Name) and "host" or "join"
-			return a.teamRole
-		end
+	a.teamHost = tostring(hub.settings.arenaHostTurn or "")
+	if not hub.party.turnLead() or not tonumber(info.keys) or tonumber(info.keys) <= 0 then
+		return "wait"
 	end
-	return nil
+	a.teamRole = "host"
+	return "host"
 end
 
 function hub.arena.teamReady(room)
@@ -26128,55 +26248,6 @@ function hub.arena.teamReady(room)
 	end
 	a.say(string.format("Heaven's Stadium: Survival team host, waiting for teammates %d/%d (start in %ds)", have, want, math.max(0, math.floor(limit - waited))))
 	return false
-end
-
-function hub.arena.teamJoinTick()
-	LPH_ATTRIBUTES(VM(NONE))
-	local a = hub.arena
-	local host = tostring(a.teamHost or "")
-	local hostKey = string.lower(host)
-	if a.teamJoinFor ~= hostKey then
-		a.teamJoinFor = hostKey
-		a.teamJoinSince = os.clock()
-	end
-	local target = nil
-	local root = workspace:FindFirstChild("_PORTALS")
-	local folder = root and root:FindFirstChild("Lobbies")
-	for _, lobby in ipairs(folder and folder:GetChildren() or {}) do
-		local owner = lobby:FindFirstChild("Owner")
-		local level = lobby:FindFirstChild("Level")
-		if owner and owner.Value and string.lower(owner.Value.Name) == hostKey and level and string.find(tostring(level.Value), "^heavens_arena") then
-			target = lobby.Name
-			break
-		end
-	end
-	if not target then
-		a.lobbyFetch()
-		for _, lobby in ipairs(a.lobbyList or {}) do
-			if type(lobby) == "table" and type(lobby.id) == "string" and string.lower(tostring(lobby.host_name or "")) == hostKey and not lobby.kicked then
-				target = lobby.id
-				break
-			end
-		end
-	end
-	if target then
-		if os.clock() >= (a.nextJoin or 0) then
-			a.nextJoin = os.clock() + 5
-			task.spawn(function()
-				pcall(invoke, "request_join_lobby", target)
-			end)
-		end
-		a.say("Heaven's Stadium: joining teammate @" .. host .. "'s Survival team")
-		return
-	end
-	local waited = os.clock() - (a.teamJoinSince or os.clock())
-	if waited > 150 then
-		a.teamGiveUpUntil = os.clock() + 300
-		a.teamJoinFor = nil
-		a.say("Heaven's Stadium: @" .. host .. " did not open Survival in time, playing on my own for 5 min")
-		return
-	end
-	a.say(string.format("Heaven's Stadium: waiting for teammate @%s to open Survival (%ds)", host, math.floor(waited)))
 end
 
 function hub.arena.joinTick(info)
@@ -26351,10 +26422,6 @@ function hub.arena.lobbyTick()
 	end
 	a.joinedName = nil
 	local room = a.room()
-	if not room and mode == "survival" and a.teamRole == "join" then
-		a.teamJoinTick()
-		return
-	end
 	if not room and mode == "survival" and not healFirst and a.teamRole ~= "host" and a.joinTick(a.info()) then
 		return
 	end
@@ -26643,6 +26710,11 @@ function hub.arena.finishAction()
 	local won, result = a.won()
 	if not result and os.clock() - hub.finishedAt < 10 then
 		return "Do Nothing"
+	end
+	if here._heavens_arena_mode == "survival" and a.teamOn() then
+		hub.finishWhy = "Survival team: checking remaining runs before the next room"
+		a.decided = { at = hub.finishedAt, action = "Back To Lobby", why = hub.finishWhy }
+		return "Back To Lobby"
 	end
 	local okReplay, replayFloor, replayMode = pcall(core.replay_floor, here, won)
 	if okReplay and replayMode == "climb" and won and os.clock() - hub.finishedAt < 12 then
@@ -31334,7 +31406,7 @@ function lobbyPlan.lobbyTick(myLobby)
 	end
 	if hub.party and (not hub.party.workedAt or hub.party.rotateHold) then
 		lobbyPlan.current = "Party (checking)"
-		local turnText = "Portal turns: " .. tostring(hub.party.rotateNote or "checking who opens next")
+		local turnText = hub.party.turnLabel() .. tostring(hub.party.rotateNote or "checking who opens next")
 		if hub.party.rotateHold and hub.status ~= turnText then
 			setStatus(turnText)
 		end
@@ -33648,6 +33720,10 @@ end
 		table.insert(lines, "script_key = \"" .. key .. "\"")
 		table.insert(lines, "env.script_key = \"" .. key .. "\"")
 	end
+	local dashToken = rawget(genv, "OrderHubDashToken")
+	if type(dashToken) == "string" and dashToken:match("^[%w_]+$") then
+		table.insert(lines, "env.OrderHubDashToken = \"" .. dashToken .. "\"")
+	end
 	table.insert(lines, "task.spawn(function()")
 	table.insert(lines, "\tfor extra = 1, 2 do")
 	table.insert(lines, "\t\ttask.wait(90)")
@@ -34426,7 +34502,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v481",
+		VERSION = "v483",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -34477,6 +34553,14 @@ hub.dash = (function()
 	function dash.key()
 		local key = genv.OrderHubKey
 		return type(key) == "string" and key ~= "" and key or nil
+	end
+
+	function dash.token()
+		if type(dash.TOKEN) == "string" and dash.TOKEN ~= "" then
+			return dash.TOKEN
+		end
+		local given = rawget(genv, "OrderHubDashToken")
+		return type(given) == "string" and given ~= "" and given or nil
 	end
 
 	function dash.newSession()
@@ -34901,7 +34985,7 @@ hub.dash = (function()
 		local response, why = hub.http.call({
 			Url = dash.URL,
 			Method = "POST",
-			Headers = { ["Content-Type"] = "application/json", ["X-OH-Token"] = dash.TOKEN },
+			Headers = { ["Content-Type"] = "application/json", ["X-OH-Token"] = dash.token() or "" },
 			Body = encoded,
 		}, dash.TIMEOUT, hub.http.LIMIT + 1)
 		local code = response and tonumber(response.StatusCode) or nil
@@ -34919,6 +35003,10 @@ hub.dash = (function()
 		now = now or dash.clock()
 		if not dash.key() then
 			dash.state = "No key"
+			return false
+		end
+		if not dash.token() then
+			dash.state = "No dash token (add it to the loader)"
 			return false
 		end
 		if dash.inflight or now < dash.failUntil then
@@ -35202,7 +35290,7 @@ function hub.cardShare.push(cards)
 	local response = hub.cardShare.request({
 		Url = hub.cardShare.URL,
 		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json", ["X-OH-Token"] = hub.dash.TOKEN },
+		Headers = { ["Content-Type"] = "application/json", ["X-OH-Token"] = hub.dash.token() or "" },
 		Body = encoded,
 	})
 	local code = response and tonumber(response.StatusCode) or nil
@@ -35213,7 +35301,7 @@ function hub.cardShare.pull()
 	local response = hub.cardShare.request({
 		Url = hub.cardShare.URL,
 		Method = "GET",
-		Headers = { ["X-OH-Token"] = hub.dash.TOKEN },
+		Headers = { ["X-OH-Token"] = hub.dash.token() or "" },
 	})
 	local code = response and tonumber(response.StatusCode) or nil
 	if not (code and code >= 200 and code < 300 and type(response.Body) == "string") then
@@ -37468,16 +37556,16 @@ local function buildUi()
 		end,
 	})
 	ui.arenaLeft:Toggle({
-		Name = "Survival Team: Take Turns Hosting (Party Members)",
+		Name = "Survival: Switch Party Leader When Runs Reach 0",
 		Default = hub.settings.arenaSurvivalTeam == true,
 		Callback = function(value)
 			if not ui.suppress then
 				setFlag("arenaSurvivalTeam", value == true)
-				hub.arena.teamGiveUpUntil = 0
-				hub.arena.teamJoinFor = nil
+				hub.party.nextTick = 0
 			end
 		end,
 	})
+	ui.arenaLeft:Label({ Text = "Enable on every account. Use the same Party Members list (up to 4 including you)." })
 	ui.arenaLeft:Slider({
 		Name = "Survival Host Waits For Team (sec)",
 		Minimum = 10,
@@ -38705,6 +38793,7 @@ local function buildUi()
 			end
 		end,
 	})
+	autoPlayLeft:Label({ Text = "Focus Farm saves for farm upgrades before damage upgrades. Place All Units First still applies." })
 	autoPlayLeft:Label({ Text = "Set each unit's Place Order, count and map spot in its slot below (Team). A unit with a map spot is placed as close to that spot as the game allows." })
 	autoPlayLeft:Header({ Text = "Upgrade" })
 	autoPlayLeft:Toggle({
@@ -38852,7 +38941,7 @@ local function buildUi()
 			end
 			levelText = "Lv " .. table.concat(parts, "/") .. (#goals < config.max and ("/" .. tostring(config.upgradeTo)) or "")
 		end
-		return string.format("P%d · x%d · %s", config.priority, config.max, levelText) .. (config.pathPct > 0 and (" · Path " .. config.pathPct .. "%") or "") .. (config.placeWave > 1 and (" · W" .. config.placeWave) or "") .. (config.upgradeWave > 1 and (" · Up W" .. config.upgradeWave) or "") .. (config.sellWave > 0 and (" · Sell W" .. config.sellWave) or "") .. (config.target ~= "Default" and (" · " .. config.target) or "") .. (config.sellMax ~= "Off" and " · Sell Max" or "") .. (spreadOn and " · Spread" or "") .. ((entry and config.hybrid ~= "Auto" and (unitData(entry.unitId) or {}).hybrid_placement == true) and (" · " .. config.hybrid) or "")
+		return string.format("P%d ยท x%d ยท %s", config.priority, config.max, levelText) .. (config.pathPct > 0 and (" ยท Path " .. config.pathPct .. "%") or "") .. (config.placeWave > 1 and (" ยท W" .. config.placeWave) or "") .. (config.upgradeWave > 1 and (" ยท Up W" .. config.upgradeWave) or "") .. (config.sellWave > 0 and (" ยท Sell W" .. config.sellWave) or "") .. (config.target ~= "Default" and (" ยท " .. config.target) or "") .. (config.sellMax ~= "Off" and " ยท Sell Max" or "") .. (spreadOn and " ยท Spread" or "") .. ((entry and config.hybrid ~= "Auto" and (unitData(entry.unitId) or {}).hybrid_placement == true) and (" ยท " .. config.hybrid) or "")
 	end
 
 	local function skillText(unitId)
@@ -39329,7 +39418,7 @@ local function buildUi()
 			end)
 			ui.teamGrid:SetTile(slot, { Title = name, Subtitle = summary, Tag = tag, Dim = entry == nil or not config.place, Viewport = view, Key = artKey, Placeholder = tostring(slot), Prepare = cleanViewport })
 			local pop = ui.slotPopups[slot]
-			pop.popup:SetHeader({ Title = name, Subtitle = "Slot " .. tostring(slot) .. " · " .. summary, Viewport = view, Key = artKey, Placeholder = tostring(slot), Prepare = cleanViewport })
+			pop.popup:SetHeader({ Title = name, Subtitle = "Slot " .. tostring(slot) .. " ยท " .. summary, Viewport = view, Key = artKey, Placeholder = tostring(slot), Prepare = cleanViewport })
 			local spotText = autoPlay.spotText(entry)
 			if pop.spotText ~= spotText then
 				pop.spotText = spotText
@@ -39499,7 +39588,7 @@ local function buildUi()
 	})
 	autoPlayLeft:Label({ Text = "Casts only buff units whose slot has Auto Skill on. Max mode waits until all of that type are placed (up to 3 minutes) before the first cast." })
 	local buffBody = linkPopup(autoPlayLeft, "Buff Settings", function()
-		return (hub.settings.buffLoopMode == buffLoop.modes[2] and "Keep up" or "Max 100%") .. " · " .. tostring(math.floor(tonumber(hub.settings.buffUnitCap) or 4)) .. " per type"
+		return (hub.settings.buffLoopMode == buffLoop.modes[2] and "Keep up" or "Max 100%") .. " ยท " .. tostring(math.floor(tonumber(hub.settings.buffUnitCap) or 4)) .. " per type"
 	end, "Buff Loop", "How buff units are cast and how many to place", icons.play)
 	ui.buildYield()
 	buffBody:Header({ Text = "Buff Loop" })
@@ -42257,7 +42346,7 @@ function hub.remote.tick()
 	local response = hub.cardShare.request({
 		Url = remote.URL,
 		Method = "POST",
-		Headers = { ["Content-Type"] = "application/json", ["X-OH-Token"] = hub.dash.TOKEN },
+		Headers = { ["Content-Type"] = "application/json", ["X-OH-Token"] = hub.dash.token() or "" },
 		Body = encoded,
 	})
 	local code = response and tonumber(response.StatusCode) or nil
