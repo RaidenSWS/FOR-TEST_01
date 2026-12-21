@@ -34545,7 +34545,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v485",
+		VERSION = "v486",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -42475,6 +42475,20 @@ function hub.reconnect.transition(state)
 	end
 end
 
+function hub.reconnect.notice()
+	LPH_ATTRIBUTES(VM(NONE))
+	local r = hub.reconnect
+	if r.warned or not hub.alive or not hub.settings.autoReconnect or genv.AnimeAdventureHub ~= hub then
+		return
+	end
+	r.warned = true
+	local text = "Roblox denied lobby access. Check your sign-in and rejoin from Roblox."
+	pcall(setStatus, text)
+	pcall(function()
+		ui.window:Notify({ Title = "Auto Reconnect", Description = text, Lifetime = 12 })
+	end)
+end
+
 function hub.reconnect.failed(result, place)
 	LPH_ATTRIBUTES(VM(NONE))
 	local r = hub.reconnect
@@ -42487,6 +42501,7 @@ function hub.reconnect.failed(result, place)
 		local now = os.clock()
 		if r.lobbyAt and now - r.lobbyAt < 45 then
 			r.denied = true
+			r.notice()
 		elseif place == r.lobby then
 			if r.refusedAt and now - r.refusedAt < 5 then
 				r.quietUntil = now + 8
@@ -42543,6 +42558,7 @@ function hub.reconnect.check()
 	end
 	local reason = r.read()
 	if not reason then
+		r.warned, r.denied, r.lobbyAt = nil, nil, nil
 		r.handled = false
 		return
 	end
@@ -42554,6 +42570,9 @@ function hub.reconnect.check()
 	spawnThread(function()
 		for index, seconds in ipairs({ 8, 20, 45 }) do
 			task.wait(seconds)
+			if os.clock() < (r.quietUntil or 0) and hub.alive and hub.settings.autoReconnect and r.read() == "reconnect" then
+				r.notice()
+			end
 			local untilAt = os.clock() + 50
 			while hub.alive and hub.settings.autoReconnect and not r.denied and r.moving() and os.clock() < untilAt do
 				task.wait(1)
