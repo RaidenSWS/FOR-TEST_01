@@ -33674,14 +33674,19 @@ function hub.autoExec.source()
 if reconnect then
 	local stopped = false
 	local movingUntil = 0
-	local listener
+	local listener, refusal
+	local quietUntil = 0
 	local function stop()
 		stopped = true
 		if listener then
 			listener:Disconnect()
 			listener = nil
 		end
-		return movingUntil
+		if refusal then
+			refusal:Disconnect()
+			refusal = nil
+		end
+		return math.max(movingUntil, quietUntil)
 	end
 	pcall(function()
 		listener = players.LocalPlayer.OnTeleport:Connect(function(state)
@@ -33689,6 +33694,13 @@ if reconnect then
 				movingUntil = 0
 			elseif state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress or state == Enum.TeleportState.WaitingForServer then
 				movingUntil = os.clock() + 45
+			end
+		end)
+	end)
+	pcall(function()
+		refusal = game:GetService("TeleportService").TeleportInitFailed:Connect(function(player, result, message, place)
+			if player == players.LocalPlayer and result == Enum.TeleportResult.Unauthorized and place == 8304191830 then
+				quietUntil = os.clock() + 8
 			end
 		end)
 	end)
@@ -33712,7 +33724,7 @@ if reconnect then
 			if os.clock() >= movingUntil and disconnected() then
 				task.wait(8)
 				if stopped or env.OrderHubStopEarlyReconnect ~= stop then return end
-				if os.clock() >= movingUntil and disconnected() then
+				if os.clock() >= math.max(movingUntil, quietUntil) and disconnected() then
 					local ok, last = pcall(function()
 						return service:GetTeleportSetting("OrderHubLobbyRetry")
 					end)
@@ -33765,10 +33777,12 @@ end
 end
 
 function hub.autoExec.requeueFailed()
-	if os.clock() < (hub.autoExec.requeueAt or 0) then
+	local now = os.clock()
+	local ready = now >= (hub.autoExec.requeueAt or 0)
+	hub.autoExec.requeueAt = now + 2
+	if not ready then
 		return
 	end
-	hub.autoExec.requeueAt = os.clock() + 1
 	hub.autoExec.requeue()
 end
 
@@ -34531,7 +34545,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v484",
+		VERSION = "v485",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -42448,7 +42462,7 @@ loadConfig()
 hub.reconnect = { lobby = 8304191830, busy = false, handled = false }
 function hub.reconnect.moving()
 	LPH_ATTRIBUTES(VM(NONE))
-	return os.clock() < (hub.reconnect.movingUntil or 0)
+	return os.clock() < math.max(hub.reconnect.movingUntil or 0, hub.reconnect.quietUntil or 0)
 end
 
 function hub.reconnect.transition(state)
@@ -42461,7 +42475,7 @@ function hub.reconnect.transition(state)
 	end
 end
 
-function hub.reconnect.failed(result)
+function hub.reconnect.failed(result, place)
 	LPH_ATTRIBUTES(VM(NONE))
 	local r = hub.reconnect
 	if result == Enum.TeleportResult.IsTeleporting then
@@ -42469,8 +42483,16 @@ function hub.reconnect.failed(result)
 		return
 	end
 	r.movingUntil = nil
-	if r.lobbyAt and os.clock() - r.lobbyAt < 45 and result == Enum.TeleportResult.Unauthorized then
-		r.denied = true
+	if result == Enum.TeleportResult.Unauthorized and (not place or place == r.lobby) then
+		local now = os.clock()
+		if r.lobbyAt and now - r.lobbyAt < 45 then
+			r.denied = true
+		elseif place == r.lobby then
+			if r.refusedAt and now - r.refusedAt < 5 then
+				r.quietUntil = now + 8
+			end
+			r.refusedAt = now
+		end
 	end
 end
 
@@ -42533,7 +42555,7 @@ function hub.reconnect.check()
 		for index, seconds in ipairs({ 8, 20, 45 }) do
 			task.wait(seconds)
 			local untilAt = os.clock() + 50
-			while hub.alive and hub.settings.autoReconnect and r.moving() and os.clock() < untilAt do
+			while hub.alive and hub.settings.autoReconnect and not r.denied and r.moving() and os.clock() < untilAt do
 				task.wait(1)
 			end
 			if r.denied or r.moving() then
@@ -42708,9 +42730,9 @@ connect(game:GetService("Players").PlayerRemoving, function(player)
 	end
 end)
 pcall(function()
-	connect(game:GetService("TeleportService").TeleportInitFailed, function(player, result, message)
+	connect(game:GetService("TeleportService").TeleportInitFailed, function(player, result, message, place)
 		if player == LocalPlayer then
-			hub.reconnect.failed(result)
+			hub.reconnect.failed(result, place)
 			if result == Enum.TeleportResult.IsTeleporting then
 				return
 			end
