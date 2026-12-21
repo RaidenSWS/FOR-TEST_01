@@ -26242,6 +26242,35 @@ function hub.arena.say(text)
 	end
 end
 
+function hub.arena.regroup()
+	LPH_ATTRIBUTES(VM(NONE))
+	local a, party = hub.arena, hub.party
+	if not party.waitMissing or party.role ~= "lead" or party.waitLeader or party.rotateHold or party.rotateFollow or hub.joining or not a.inArenaLobby() then
+		return false
+	end
+	if not (hub.settings.partyAutoInvite or party.rotateLead) or (party.inParty() and not party.isOwner()) then
+		return false
+	end
+	local now = os.clock()
+	if now < (a.nextRegroupCheck or 0) or (party.waitUntil and now >= party.waitUntil) then
+		return false
+	end
+	a.nextRegroupCheck = now + 2
+	for _, name in ipairs(party.pickedList()) do
+		local key = string.lower(name)
+		local since = party.missSince and party.missSince[key]
+		if since and now - since >= 10 and party.expecting and party.expecting[key] and not (party.gaveUp and party.gaveUp[key]) and not party.pickupSkipped(name) and not party.find(name) then
+			local beat = party.alive(name)
+			local away = beat and beat.place == 8304191830 and beat.job ~= game.JobId and beat.age <= 15
+			local offline = not beat and now - since >= 30
+			if away or offline then
+				return a.leaveFor("party pickup @" .. name)
+			end
+		end
+	end
+	return false
+end
+
 function hub.arena.leaveFor(pick)
 	LPH_ATTRIBUTES(VM(NONE))
 	local a = hub.arena
@@ -31206,6 +31235,10 @@ end
 
 function lobbyPlan.lobbyTick(myLobby)
 	LPH_ATTRIBUTES(VM(NONE))
+	if hub.party.waitMissing and hub.arena.regroup() then
+		lobbyPlan.current = "Party (returning to the main lobby)"
+		return
+	end
 	if hub.privateServer.target() then
 		local okPrivate, busy = pcall(hub.privateServer.tick)
 		if okPrivate and busy then
@@ -34393,7 +34426,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v480",
+		VERSION = "v481",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
