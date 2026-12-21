@@ -18263,12 +18263,15 @@ end
 function hub.party.followLeader(name, beat)
 	LPH_ATTRIBUTES(VM(NONE))
 	local party = hub.party
+	if hub.reconnect and (hub.reconnect.busy or hub.reconnect.moving()) then
+		return
+	end
 	if os.clock() < (party.followAt or 0) then
 		return
 	end
 	party.followTries = (party.followTries or 0) + 1
 	party.followAt = os.clock() + (party.followTries >= 3 and 300 or 45)
-	party.teleportAt = os.clock()
+	party.followJob = nil
 	local privateId = type(beat.ps) == "string" and beat.ps ~= "" and beat.ps or nil
 	party.privateJobs = party.privateJobs or {}
 	if not privateId and party.privateJobs[beat.job] then
@@ -18283,6 +18286,7 @@ function hub.party.followLeader(name, beat)
 		party.state = "Leader @" .. name .. " is in another lobby server, waiting for its server info (update the hub on every screen)"
 		return
 	end
+	party.teleportAt = os.clock()
 	party.state ="Joining leader @" .. name .. " in their " .. (privateId and ("private server " .. privateId) or "lobby server") .. " (try " .. party.followTries .. ")"
 	setStatus("Party leader @" .. name .. " is in another lobby server, joining it")
 	if privateId then
@@ -18295,6 +18299,7 @@ function hub.party.followLeader(name, beat)
 		return
 	end
 	party.followJob = beat.job
+	party.followJobAt = os.clock()
 	pcall(function()
 		game:GetService("TeleportService"):TeleportToPlaceInstance(8304191830, beat.job, LocalPlayer)
 	end)
@@ -33668,9 +33673,25 @@ function hub.autoExec.source()
 		[=[
 if reconnect then
 	local stopped = false
+	local movingUntil = 0
+	local listener
 	local function stop()
 		stopped = true
+		if listener then
+			listener:Disconnect()
+			listener = nil
+		end
+		return movingUntil
 	end
+	pcall(function()
+		listener = players.LocalPlayer.OnTeleport:Connect(function(state)
+			if state == Enum.TeleportState.Failed then
+				movingUntil = 0
+			elseif state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress or state == Enum.TeleportState.WaitingForServer then
+				movingUntil = os.clock() + 45
+			end
+		end)
+	end)
 	env.OrderHubStopEarlyReconnect = stop
 	task.spawn(function()
 		local service = game:GetService("TeleportService")
@@ -33688,10 +33709,10 @@ if reconnect then
 			return found and visible
 		end
 		while not stopped and env.OrderHubStopEarlyReconnect == stop do
-			if disconnected() then
+			if os.clock() >= movingUntil and disconnected() then
 				task.wait(8)
 				if stopped or env.OrderHubStopEarlyReconnect ~= stop then return end
-				if disconnected() then
+				if os.clock() >= movingUntil and disconnected() then
 					local ok, last = pcall(function()
 						return service:GetTeleportSetting("OrderHubLobbyRetry")
 					end)
@@ -33741,6 +33762,14 @@ end
 	table.insert(lines, "\ttask.wait(3 * attempt)")
 	table.insert(lines, "end")
 	return table.concat(lines, "\n")
+end
+
+function hub.autoExec.requeueFailed()
+	if os.clock() < (hub.autoExec.requeueAt or 0) then
+		return
+	end
+	hub.autoExec.requeueAt = os.clock() + 1
+	hub.autoExec.requeue()
 end
 
 function hub.autoExec.requeue()
@@ -34502,7 +34531,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v483",
+		VERSION = "v484",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -42417,6 +42446,34 @@ if not hub.alive then
 end
 loadConfig()
 hub.reconnect = { lobby = 8304191830, busy = false, handled = false }
+function hub.reconnect.moving()
+	LPH_ATTRIBUTES(VM(NONE))
+	return os.clock() < (hub.reconnect.movingUntil or 0)
+end
+
+function hub.reconnect.transition(state)
+	LPH_ATTRIBUTES(VM(NONE))
+	local r = hub.reconnect
+	if state == Enum.TeleportState.Failed then
+		r.movingUntil = nil
+	elseif state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress or state == Enum.TeleportState.WaitingForServer then
+		r.movingUntil = os.clock() + 45
+	end
+end
+
+function hub.reconnect.failed(result)
+	LPH_ATTRIBUTES(VM(NONE))
+	local r = hub.reconnect
+	if result == Enum.TeleportResult.IsTeleporting then
+		r.movingUntil = os.clock() + 25
+		return
+	end
+	r.movingUntil = nil
+	if r.lobbyAt and os.clock() - r.lobbyAt < 45 and result == Enum.TeleportResult.Unauthorized then
+		r.denied = true
+	end
+end
+
 function hub.reconnect.read()
 	LPH_ATTRIBUTES(VM(NONE))
 	local ok, message = pcall(function()
@@ -42428,6 +42485,10 @@ function hub.reconnect.read()
 		local overlay = root and root:FindFirstChild("promptOverlay")
 		local child = overlay and overlay:FindFirstChild("ErrorPrompt")
 		if child and child.Visible then
+			local code = child:FindFirstChild("ErrorCode", true)
+			if code and code:IsA("TextLabel") then
+				text ..= " " .. string.lower(code.Text)
+			end
 			local label = child:FindFirstChild("ErrorMessage", true)
 			if label and type(label.Text) == "string" then
 				text ..= " " .. string.lower(label.Text)
@@ -42441,6 +42502,9 @@ function hub.reconnect.read()
 	end
 	if string.find(text, "session refused", 1, true) or string.find(text, "auth error", 1, true) or string.find(text, "403", 1, true) then
 		return "session"
+	end
+	if string.find(text, "reconnect was unsuccessful", 1, true) or string.find(text, "%f[%d]773%f[%D]") then
+		return "reconnect"
 	end
 	return text == "" and "prompt" or "disconnect"
 end
@@ -42460,13 +42524,22 @@ function hub.reconnect.check()
 		r.handled = false
 		return
 	end
-	if r.handled then
+	if r.handled and not (reason == "reconnect" and r.reason ~= "reconnect" and r.reason ~= "session" and not r.denied) then
 		return
 	end
 	r.handled, r.busy, r.reason = true, true, reason
+	r.lobbyAt, r.denied = nil, false
 	spawnThread(function()
 		for index, seconds in ipairs({ 8, 20, 45 }) do
 			task.wait(seconds)
+			local untilAt = os.clock() + 50
+			while hub.alive and hub.settings.autoReconnect and r.moving() and os.clock() < untilAt do
+				task.wait(1)
+			end
+			if r.denied or r.moving() then
+				r.handled = r.denied
+				break
+			end
 			if not hub.alive or not hub.settings.autoReconnect or genv.AnimeAdventureHub ~= hub then
 				r.handled = false
 				break
@@ -42476,29 +42549,46 @@ function hub.reconnect.check()
 				r.handled = false
 				break
 			end
-			if current == "session" then
+			if current == "session" or (current == "reconnect" and r.reason ~= "session") then
 				r.reason = current
 			end
-			if index > 1 and r.reason ~= "disconnect" then
+			if index > 1 and r.reason ~= "disconnect" and r.reason ~= "reconnect" then
 				break
 			end
 			local service = game:GetService("TeleportService")
 			local ok, last = pcall(function()
 				return service:GetTeleportSetting("OrderHubLobbyRetry")
 			end)
-			if index == 1 and ok and tonumber(last) and os.time() - tonumber(last) < 120 then
-				break
+			if ok and tonumber(last) and os.time() - tonumber(last) < 120 and (index == 1 or last ~= r.lastMark) then
+				if r.reason == "reconnect" and index == 1 then
+					local remaining = math.clamp(120 - (os.time() - tonumber(last)), 1, 120)
+					task.wait(remaining)
+					if not hub.alive or not hub.settings.autoReconnect or genv.AnimeAdventureHub ~= hub or r.moving() or r.denied or r.read() ~= "reconnect" then
+						r.handled = false
+						break
+					end
+					local valid, stamp = pcall(function()
+						return service:GetTeleportSetting("OrderHubLobbyRetry")
+					end)
+					if not valid or stamp ~= last then
+						break
+					end
+				else
+					break
+				end
 			end
 			local marked = pcall(function()
-				service:SetTeleportSetting("OrderHubLobbyRetry", os.time())
+				r.lastMark = os.time()
+				service:SetTeleportSetting("OrderHubLobbyRetry", r.lastMark)
 			end)
 			if r.reason == "session" and not (ok and marked) then
 				break
 			end
+			r.lobbyAt = os.clock()
 			pcall(function()
 				service:Teleport(r.lobby, LocalPlayer)
 			end)
-			if r.reason ~= "disconnect" then
+			if r.reason ~= "disconnect" and r.reason ~= "reconnect" then
 				break
 			end
 		end
@@ -42506,8 +42596,14 @@ function hub.reconnect.check()
 	end)
 end
 
+pcall(function()
+	connect(LocalPlayer.OnTeleport, hub.reconnect.transition)
+end)
 if genv.OrderHubStopEarlyReconnect then
-	pcall(genv.OrderHubStopEarlyReconnect)
+	local ok, untilAt = pcall(genv.OrderHubStopEarlyReconnect)
+	if ok and type(untilAt) == "number" then
+		hub.reconnect.movingUntil = math.max(hub.reconnect.movingUntil or 0, untilAt)
+	end
 	genv.OrderHubStopEarlyReconnect = nil
 end
 pcall(function()
@@ -42593,7 +42689,7 @@ nameMask.hook(nameMask.on)
 connect(LocalPlayer.OnTeleport, function(state)
 	pcall(eventTeam.onTeleport, state)
 	if state == Enum.TeleportState.Failed then
-		hub.autoExec.requeue()
+		hub.autoExec.requeueFailed()
 	elseif state == Enum.TeleportState.Started or state == Enum.TeleportState.InProgress then
 		hub.party.teleportAt = os.clock()
 		pcall(hub.dash.teleporting)
@@ -42614,17 +42710,21 @@ end)
 pcall(function()
 	connect(game:GetService("TeleportService").TeleportInitFailed, function(player, result, message)
 		if player == LocalPlayer then
+			hub.reconnect.failed(result)
+			if result == Enum.TeleportResult.IsTeleporting then
+				return
+			end
 			pcall(function()
 				local party = hub.party
 				local job = party.followJob
-				if job and os.clock() - (party.teleportAt or 0) < 60 and (result == Enum.TeleportResult.Unauthorized or string.find(string.lower(tostring(message or "")), "private", 1, true)) then
+				if job and os.clock() - (party.followJobAt or -100) < 60 and (not hub.reconnect.lobbyAt or hub.reconnect.lobbyAt < party.followJobAt) and (result == Enum.TeleportResult.Unauthorized or string.find(string.lower(tostring(message or "")), "private", 1, true)) then
 					party.privateJobs = party.privateJobs or {}
 					party.privateJobs[job] = true
 					party.followJob = nil
 					party.state = "Leader's server is private, stopped joining it by link"
 				end
 			end)
-			hub.autoExec.requeue()
+			hub.autoExec.requeueFailed()
 		end
 	end)
 end)
