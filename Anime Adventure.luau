@@ -35017,7 +35017,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v500",
+		VERSION = "v501",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -35251,6 +35251,19 @@ hub.dash = (function()
 		return list
 	end
 
+	function dash.sssStats(unit)
+		if type(unit.trait_stats) ~= "table" then
+			return nil
+		end
+		local stats = {}
+		for _, stat in ipairs(hub.kai.stats) do
+			if hub.kai.rankOf(unit, stat) == "SSS" then
+				stats[hub.kai.statNames[stat]] = hub.kai.pct(unit, stat)
+			end
+		end
+		return next(stats) and stats or nil
+	end
+
 	function dash.inventory()
 		local session = try(gameSession)
 		if not session then
@@ -35269,24 +35282,33 @@ hub.dash = (function()
 				end
 			end
 		end)
-		local units, groups = {}, {}
+		local units, groups, regular = {}, {}, {}
 		for _, unit in pairs(type(owned) == "table" and owned or {}) do
 			if type(unit) == "table" and type(unit.unit_id) == "string" then
 				local shiny = unit.shiny == true or unit._shiny == true
 				local key = unit.unit_id .. (shiny and "|s" or "")
 				local level = tonumber(unit.level or unit.lvl)
 				local entry = groups[key]
-				if entry then
+				local sss = try(dash.sssStats, unit)
+				if sss and #units < 400 then
+					table.insert(units, { id = unit.unit_id, lv = level, sh = shiny, sss = sss })
+				elseif entry then
 					entry.c += 1
 					if level and (not entry.lv or level > entry.lv) then
 						entry.lv = level
 					end
-				elseif #units < 400 then
+				elseif #regular < 400 then
 					entry = { id = unit.unit_id, lv = level, sh = shiny, c = 1 }
 					groups[key] = entry
-					table.insert(units, entry)
+					table.insert(regular, entry)
 				end
 			end
+		end
+		for _, entry in ipairs(regular) do
+			if #units >= 400 then
+				break
+			end
+			table.insert(units, entry)
 		end
 		local all = try(function()
 			return dungeon.lootSnapshot().items
