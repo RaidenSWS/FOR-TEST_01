@@ -19473,15 +19473,18 @@ end
 
 function autoPlay.focusAction(entries, placeOrder, roomy, laneWait, upgrade)
 	LPH_ATTRIBUTES(VM(NONE))
-	local placement, money
+	local placement, money, first
 	for _, entry in ipairs(placeOrder) do
-		if entry.focusFarm and roomy and not (laneWait and not entry.farm) and entry.slot < 100 and #entry.models < entry.cap and os.clock() >= (autoPlay.placeRest[entry.uuid] or 0) and os.clock() >= (autoPlay.placePause or 0) then
-			placement = { kind = "place", entry = entry, cost = entry.cost, why = "Focus Farm" }
-			money = myResource()
-			if not upgrade or (entry.cost or 0) <= money then
-				return placement
+		if roomy and not (laneWait and not entry.farm) and entry.slot < 100 and #entry.models < entry.cap and os.clock() >= (autoPlay.placeRest[entry.uuid] or 0) and os.clock() >= (autoPlay.placePause or 0) then
+			if entry.focusFarm then
+				placement = { kind = "place", entry = entry, cost = entry.cost, why = "Focus Farm" }
+				money = myResource()
+				if not upgrade or hub.settings.placeAllFirst ~= false or (entry.cost or 0) <= money then
+					return placement
+				end
+				break
 			end
-			break
+			first = first or { kind = "place", entry = entry, cost = entry.cost }
 		end
 	end
 	if not upgrade then
@@ -19508,6 +19511,9 @@ function autoPlay.focusAction(entries, placeOrder, roomy, laneWait, upgrade)
 	end
 	if placement and (not farm or farm.cost > money) then
 		return placement
+	end
+	if first and (farm or waiting) and hub.settings.placeAllFirst ~= false then
+		return first
 	end
 	if not farm and waiting then
 		return { kind = "idle", text = waiting }
@@ -19713,6 +19719,24 @@ local function nextAction()
 		end
 	end
 	autoPlay.smartOn = false
+	if focusFarm and hub.settings.placeAllFirst ~= false and roomy then
+		local pending = false
+		local now = os.clock()
+		local orders = okOrder and arenaOrder and { arenaOrder, placeOrder } or { placeOrder }
+		for _, order in ipairs(orders) do
+			for _, entry in ipairs(order) do
+				if entry.slot < 100 and #entry.models < entry.cap and not (lastWave and entry.farm) then
+					pending = true
+					if not (laneWait and not entry.farm) and now >= (autoPlay.placeRest[entry.uuid] or 0) and now >= (autoPlay.placePause or 0) then
+						return { kind = "place", entry = entry, cost = entry.cost, why = "Place All Units First" }
+					end
+				end
+			end
+		end
+		if pending then
+			return { kind = "idle", text = "Place All Units First: waiting to retry placement" }
+		end
+	end
 	if focusFarm and not lastWave and not autoPlay.waveReached("sellFarmWave") then
 		local focused = autoPlay.focusAction(entries, placeOrder, roomy, laneWait, hub.settings.autoPlayUpgrade or autoPlay.waveReached("upgradeAllWave"))
 		if focused then
@@ -34621,7 +34645,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v490",
+		VERSION = "v492",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -38928,7 +38952,7 @@ local function buildUi()
 			end
 		end,
 	})
-	autoPlayLeft:Label({ Text = "Focus Farm places farms first, then upgrades them by Priority before placing other units. Requires Auto Upgrade." })
+	autoPlayLeft:Label({ Text = "Focus Farm upgrades farms before damage units. Place All Units First still controls placement. Requires Auto Upgrade." })
 	autoPlayLeft:Label({ Text = "Set each unit's Place Order, count and map spot in its slot below (Team). A unit with a map spot is placed as close to that spot as the game allows." })
 	autoPlayLeft:Header({ Text = "Upgrade" })
 	autoPlayLeft:Toggle({
