@@ -17753,6 +17753,55 @@ function hub.party.claimedBy(ring)
 	return found
 end
 
+function hub.party.survivalCount(beat)
+	LPH_ATTRIBUTES(VM(NONE))
+	if not beat then
+		return nil
+	end
+	if beat.net then
+		return tonumber(beat.skeys or beat.portals)
+	end
+	return tonumber(beat.skeys)
+end
+
+function hub.party.survivalRoster()
+	LPH_ATTRIBUTES(VM(NONE))
+	local party = hub.party
+	if not party.survivalTurns() then
+		return nil
+	end
+	local turn = string.lower(tostring(hub.settings.arenaHostTurn or ""))
+	local lines = {}
+	local known, available = 0, 0
+	for _, name in ipairs(party.ring()) do
+		local key = string.lower(name)
+		local left
+		if key == string.lower(LocalPlayer.Name) then
+			left = hub.arena.teamKeys()
+		else
+			left = party.survivalCount(party.turnBeat(name))
+		end
+		local status = "no recent data"
+		if left ~= nil then
+			known += 1
+			if left > 0 then
+				available += 1
+				status = tostring(left) .. " left"
+			else
+				status = "0 left (empty)"
+			end
+		end
+		local role = key == turn and (left and left > 0 and "Host " or "Waiting ") or ""
+		table.insert(lines, role .. "@" .. name .. "  " .. status)
+	end
+	if available == 0 and known == #lines then
+		table.insert(lines, "Everyone is out of runs. Waiting for refill.")
+	elseif party.rotateNote then
+		table.insert(lines, party.rotateNote)
+	end
+	return table.concat(lines, "\n")
+end
+
 function hub.party.turnPlan(inParty, others, owner, ownerPlayer)
 	LPH_ATTRIBUTES(VM(NONE))
 	local party = hub.party
@@ -17784,8 +17833,8 @@ function hub.party.turnPlan(inParty, others, owner, ownerPlayer)
 			local beat = party.turnBeat(name)
 			beats[key] = beat
 			local count = beat and tonumber(beat.portals)
-			if survival and beat and not beat.net then
-				count = tonumber(beat.skeys)
+			if survival then
+				count = party.survivalCount(beat)
 			end
 			if count then
 				counts[key] = count
@@ -17941,7 +17990,7 @@ function hub.party.turnPlan(inParty, others, owner, ownerPlayer)
 		return key == myKey or (beats[key] ~= nil and beats[key].place == 8304191830 and (party.turnSkip[key] or 0) <= now)
 	end
 	local pick = nil
-	if survival and inParty and not owner and ownerPlayer and ((counts[string.lower(ownerPlayer.Name)] or 0) > 0 or (not counts[string.lower(ownerPlayer.Name)] and now - party.arrivedAt < 15)) then
+	if survival and inParty and not owner and ownerPlayer and ((counts[string.lower(ownerPlayer.Name)] or 0) > 0 or (not counts[string.lower(ownerPlayer.Name)] and now - (party.arrivedAt or 0) < 15)) then
 		party.setTurn(ownerPlayer.Name)
 		return "hold"
 	end
@@ -17951,6 +18000,10 @@ function hub.party.turnPlan(inParty, others, owner, ownerPlayer)
 			pick = name
 			break
 		end
+	end
+	if survival and not pick then
+		party.rotateNote = "no available Survival host, waiting for runs or teammates"
+		return "hold"
 	end
 	if not pick then
 		for _, name in ipairs(ring) do
@@ -26397,7 +26450,7 @@ function hub.arena.teamMates()
 	local list = {}
 	for _, name in ipairs(hub.party.pickedList()) do
 		local beat = hub.party.alive(name)
-		local keys = beat and tonumber(beat.skeys or (beat.net and beat.portals))
+		local keys = hub.party.survivalCount(beat)
 		if keys then
 			table.insert(list, { name = name, keys = keys, beat = beat })
 		end
@@ -28888,7 +28941,11 @@ function hub.arena.labelText()
 		local candies = profile and type(profile.resources) == "table" and tonumber(profile.resources.HalloweenCandies) or 0
 		table.insert(lines, string.format("Floor %d | Best %d | HP %d/%d | Tickets %d | Candies %d", info.floor, info.best, info.hp, info.maxHp, itemCount("arena_ticket"), candies))
 		if info.survival then
-			table.insert(lines, string.format("Survival keys %d/%d", info.keys, info.keysMax))
+			table.insert(lines, "Survival keys " .. tostring(info.keys or "?") .. "/" .. tostring(info.keysMax or "?"))
+			local roster = hub.party.survivalRoster()
+			if roster then
+				table.insert(lines, roster)
+			end
 		end
 		local stuck = a.stuck()
 		if (tonumber(stuck.farmLeft) or 0) > 0 then
@@ -34790,7 +34847,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v493",
+		VERSION = "v494",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -37869,7 +37926,7 @@ local function buildUi()
 			end
 		end,
 	})
-	ui.arenaLeft:Label({ Text = "Enable on every account. Use the same Party Members list (up to 4 including you)." })
+	ui.arenaLeft:Label({ Text = "Enable on every account. Select the same team (up to 4 total). The host uses all remaining runs, then passes to the next available player." })
 	ui.arenaLeft:Slider({
 		Name = "Survival Host Waits For Team (sec)",
 		Minimum = 10,
