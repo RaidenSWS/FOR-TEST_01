@@ -32089,7 +32089,7 @@ function lobbyPlan.refreshUi()
 		{ "summerOpenLabel", hub.settings.summerOpenStars and (eventTeam.openState or "Waiting for the lobby") or "Off" },
 		{ "killSwapLabel", hub.settings.killSwapOn and tostring(hub.killSwap.state or "Waiting") or "Off" },
 		{ "unitCareLabel", (hub.settings.autoRestat or hub.settings.autoEvolve) and tostring(hub.unitCare.state or "Waiting") or "Off" },
-		{ "calendarLabel", hub.settings.autoCalendar and tostring(hub.unitCare.calState or "Waiting for the lobby") or "Off" },
+		{ "calendarLabel", hub.unitCare.calState or "Off" },
 		{ "summerProgressLabel", eventTeam.progressText() },
 		{ "summerSecretLabel", eventTeam.secretText() },
 		{ "summerMerchantLabel", eventTeam.merchant.state },
@@ -34051,19 +34051,42 @@ function hub.kai.matchTick()
 	end
 end
 
-function hub.unitCare.calendarTick()
+function hub.unitCare.calendarTick(manual)
 	LPH_ATTRIBUTES(VM(NONE))
 	local uc = hub.unitCare
-	if not hub.settings.autoCalendar then
-		uc.calState = "Off"
+	if uc.calBusy or not hub.alive then
 		return
 	end
-	if os.clock() < uc.calAt then
+	if manual then
+		if os.clock() < (uc.calClickAt or 0) then
+			return
+		end
+		uc.calClickAt = os.clock() + 3
+	elseif not hub.settings.autoCalendar or os.clock() < uc.calAt then
 		return
 	end
+	uc.calBusy = true
+	uc.calState = "Checking holiday calendar"
+	local ok = pcall(uc.checkCalendar, manual)
+	uc.calBusy = false
+	if not ok then
+		uc.calState = "Calendar unavailable, try again"
+	end
+	if manual and hub.alive then
+		setStatus("Calendar: " .. uc.calState)
+	end
+end
+
+function hub.unitCare.checkCalendar(manual)
+	LPH_ATTRIBUTES(VM(NONE))
+	local uc = hub.unitCare
 	uc.calAt = os.clock() + 60
 	local day, played, done = invoke("get_christmas_calendar_available_day")
-	if not done or day == nil or day == false then
+	if not done then
+		uc.calState = "Calendar unavailable, try again in the lobby"
+		return
+	end
+	if day == nil or day == false then
 		uc.calState = "No calendar day open"
 		uc.calAt = os.clock() + 300
 		return
@@ -34079,20 +34102,27 @@ function hub.unitCare.calendarTick()
 		uc.calAt = os.clock() + 300
 		return
 	end
-	local needed = tonumber(holiday._play_seconds) or 0
-	if type(played) == "number" and played < needed then
+	local needed = tonumber(holiday._play_seconds)
+	played = tonumber(played)
+	if needed and played and played < needed then
 		local left = math.ceil((needed - played) / 60)
 		uc.calState = "Day " .. tostring(day) .. ": play " .. left .. "m more"
-		uc.calAt = os.clock() + math.clamp(needed - played, 60, 600)
+		uc.calAt = os.clock() + math.clamp(needed - played, 5, 60)
+		return
+	end
+	if not hub.alive or (not manual and not hub.settings.autoCalendar) then
+		uc.calState = "Off"
 		return
 	end
 	local result, _, claimed = invoke("claim_christmas_calendar_reward")
 	if claimed and result then
 		uc.calState = "Claimed day " .. tostring(day)
-		setStatus("Calendar: claimed day " .. tostring(day))
+		if not manual then
+			setStatus("Calendar: claimed day " .. tostring(day))
+		end
 		uc.calAt = os.clock() + 300
 	else
-		uc.calState = "Day " .. tostring(day) .. ": claim did not go through (level 10 needed)"
+		uc.calState = "Day " .. tostring(day) .. ": reward not confirmed, check the calendar"
 		uc.calAt = os.clock() + 300
 	end
 end
@@ -35017,7 +35047,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v501",
+		VERSION = "v502",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -41085,7 +41115,7 @@ local function buildUi()
 	})
 	teamLeft:Label({ Text = "Deletes artifacts in your bag with the picked grades. A grade covers its + and - (C = C-, C, C+). Artifacts on a unit are never touched." })
 	ui.artifactTrashLabel = teamLeft:Label({ Text = "Off" })
-	teamLeft:Header({ Text = "Calendar" })
+	teamLeft:Header({ Text = "Holiday Calendar" })
 	teamLeft:Toggle({
 		Name = "Auto Claim Calendar",
 		Default = hub.settings.autoCalendar == true,
@@ -41093,10 +41123,19 @@ local function buildUi()
 			if not ui.suppress then
 				setFlag("autoCalendar", value)
 				hub.unitCare.calAt = 0
+				hub.unitCare.calState = value and "Waiting for the lobby" or "Off"
 			end
 		end,
 	})
-	ui.calendarLabel = teamLeft:Label({ Text = "Off" })
+	teamLeft:Button({
+		Name = "Claim Calendar Reward",
+		Callback = function()
+			if not ui.suppress then
+				task.spawn(hub.unitCare.calendarTick, true)
+			end
+		end,
+	})
+	ui.calendarLabel = teamLeft:Label({ Text = hub.unitCare.calState or "Off" })
 	teamRight:Header({ Text = "Saved Teams" })
 	ui.teamsParagraph = teamRight:Paragraph({ Header = "Saved Teams", Body = "Loading" })
 	ui.refreshTeams = function()
