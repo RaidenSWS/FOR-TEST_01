@@ -34545,7 +34545,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v486",
+		VERSION = "v488",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -34594,8 +34594,18 @@ hub.dash = (function()
 	end
 
 	function dash.key()
-		local key = genv.OrderHubKey
-		return type(key) == "string" and key ~= "" and key or nil
+		local function clean(value)
+			if type(value) ~= "string" then
+				return nil
+			end
+			local key = value:match("^%s*([%w_]+)%s*$")
+			return key and #key >= 16 and #key <= 128 and key or nil
+		end
+		local key = clean(genv.OrderHubKey) or clean(rawget(genv, "script_key")) or clean(script_key)
+		if key then
+			genv.OrderHubKey = key
+		end
+		return key
 	end
 
 	function dash.token()
@@ -35028,11 +35038,11 @@ hub.dash = (function()
 		local response, why = hub.http.call({
 			Url = dash.URL,
 			Method = "POST",
-			Headers = { ["Content-Type"] = "application/json", ["X-OH-Token"] = dash.token() or "" },
+			Headers = { ["Content-Type"] = "application/json", ["X-OH-Token"] = dash.token() },
 			Body = encoded,
 		}, dash.TIMEOUT, hub.http.LIMIT + 1)
 		local code = response and tonumber(response.StatusCode) or nil
-		if code and ((code >= 200 and code < 300) or code == 429) then
+		if code and code >= 200 and code < 300 then
 			dash.backoff = 0
 			dash.sent += 1
 			dash.state = "Sent " .. os.date("%H:%M:%S")
@@ -35046,10 +35056,6 @@ hub.dash = (function()
 		now = now or dash.clock()
 		if not dash.key() then
 			dash.state = "No key"
-			return false
-		end
-		if not dash.token() then
-			dash.state = "No dash token (add it to the loader)"
 			return false
 		end
 		if dash.inflight or now < dash.failUntil then
@@ -35105,7 +35111,15 @@ hub.dash = (function()
 		end
 		task.spawn(function()
 			local okPost, sent = pcall(dash.post, body)
-			if okPost and sent and reported > 0 then
+			if not okPost then
+				failed("post")
+			end
+			if not sent or not okPost then
+				dash.lastPrint = nil
+				if body.ev == "finish" and dash.lastFail == "HTTP 429" and not dash.pendingFinish then
+					dash.pendingFinish = body
+				end
+			elseif reported > 0 then
 				dash.failCount = math.max(0, dash.failCount - reported)
 			end
 			dash.inflight = false
@@ -35225,7 +35239,9 @@ hub.dash = (function()
 		spawnThread(function()
 			task.wait(4)
 			while hub.alive do
-				pcall(dash.tick)
+				if not pcall(dash.tick) then
+					failed("tick")
+				end
 				task.wait(2)
 			end
 		end)
