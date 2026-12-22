@@ -4696,7 +4696,8 @@ local defaults = {
 	evolveUnits = {},
 	evolveRestatFirst = false,
 	evolveBuyItems = false,
-	autoCalendar = false,
+	autoCalendar = true,
+	autoCalendarSaved = true,
 	summerKeepPearls = 5000,
 	summerMerchant = false,
 	summerMerchantItems = {},
@@ -4731,6 +4732,7 @@ local defaults = {
 	modeTeams = {},
 	lobbyOrder = { "Challenge", "Daily Challenge", "Summer Hunt", "Dungeon", "Infinity Mansion", "Portal", "Raid", "Misty Village", "Heaven's Stadium", "Story", "Auto Join" },
 	arenaOn = false,
+	arenaPrivateLobby = false,
 	arenaPauseAt = 0,
 	arenaResetAt = 0,
 	arenaMode = "Climb",
@@ -5311,6 +5313,10 @@ local function loadConfig()
 				hub.settings.finishReplay = old == "Replay"
 				hub.settings.finishLobby = old == "Back To Lobby"
 			end
+			if data.settings.autoCalendarSaved ~= true then
+				hub.settings.autoCalendar = true
+			end
+			hub.settings.autoCalendarSaved = true
 			if data.settings.mistyOnSaved ~= true then
 				hub.settings.mistyOn = hub.settings.mistyMode ~= "Off" and hub.settings.mistyMode ~= "Misty Tower"
 			end
@@ -5486,7 +5492,7 @@ hub.shareConfig = {
 	prefix = "OrderHubAA:",
 	prefix2 = "OrderHubAA2:",
 	alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
-	skip = { webhookUrl = true, webhookPing = true, webhookSession = true, webhookOn = true, rogueSeen = true, rogueSeenFull = true, rogueKinds = true, rogueEffects = true, rogueFlat = true, mapShapes = true, mapPickKey = true, dungeonHold = true, challengeSeen = true, challengeTry = true, challengeSkip = true, merchantSeen = true, merchantDone = true, customLevel = true, macro = true, playMacro = true, spreadOffDefault = true, buffLoopOnce = true, partyLeadRoster = true, partyWeb = true, partyWebLead = true, partyTurn = true, arenaHostTurn = true, partyLastLeader = true, partyLeaderParty = true, partyLeaderGone = true, dungeonChestLoot = true, partyWasLead = true, partyLeftBehind = true, partyPickupSkip = true, partySelfUntil = true, mistyOnSaved = true, fpsRobloxCap = true, hideKey = true, killSwapQueue = true, arenaPauseAt = true, arenaResetAt = true },
+	skip = { webhookUrl = true, webhookPing = true, webhookSession = true, webhookOn = true, rogueSeen = true, rogueSeenFull = true, rogueKinds = true, rogueEffects = true, rogueFlat = true, mapShapes = true, mapPickKey = true, dungeonHold = true, challengeSeen = true, challengeTry = true, challengeSkip = true, merchantSeen = true, merchantDone = true, customLevel = true, macro = true, playMacro = true, spreadOffDefault = true, buffLoopOnce = true, partyLeadRoster = true, partyWeb = true, partyWebLead = true, partyTurn = true, arenaHostTurn = true, partyLastLeader = true, partyLeaderParty = true, partyLeaderGone = true, dungeonChestLoot = true, partyWasLead = true, partyLeftBehind = true, partyPickupSkip = true, partySelfUntil = true, autoCalendarSaved = true, mistyOnSaved = true, fpsRobloxCap = true, hideKey = true, killSwapQueue = true, arenaPauseAt = true, arenaResetAt = true },
 	slotDefaults = { place = true, max = 6, placeOrder = 0, upgradeTo = 15, skill = false, skillWave = 1, skillBossOnly = false, placeWave = 1, upgradeWave = 1, spread = "Off", sellWave = 0, target = "Default", sellMax = "Off" },
 }
 
@@ -26288,6 +26294,7 @@ function hub.arena.target()
 	local mode = hub.settings.arenaMode or "Climb"
 	local why = nil
 	if mode == "Survival" then
+		local allowPublic = hub.settings.arenaPrivateLobby ~= true and hub.settings.arenaSurvivalJoin ~= false
 		local teamRole = info.survival and a.teamPlan(info) or nil
 		if teamRole == "host" then
 			return info.floor, "survival", "Survival team: " .. tostring(info.keys) .. " runs left", false
@@ -26297,13 +26304,13 @@ function hub.arena.target()
 		if info.survival and (tonumber(info.keys) or 0) > 0 then
 			return info.floor, "survival", "Survival", false
 		end
-		if info.survival and hub.settings.arenaSurvivalJoin ~= false and os.clock() >= (a.joinGiveUpUntil or 0) then
+		if info.survival and allowPublic and os.clock() >= (a.joinGiveUpUntil or 0) then
 			return info.floor, "survival", "no Survival keys left, joining a team", false
 		end
 		if info.survival then
 			local pick = hub.settings.arenaSurvivalOut
 			local out = pick == "Climb" and "Climb" or (pick == "Training Top Floor" and "Training" or "Fight")
-			why = string.format("Survival limit reached (no keys%s), %s", hub.settings.arenaSurvivalJoin ~= false and " and no team to join" or "", out == "Fight" and "fighting the top floor" or (out == "Training" and "training on the top Training floor" or "climbing"))
+			why = string.format("Survival limit reached (no keys%s), %s", allowPublic and " and no team to join" or "", out == "Fight" and "fighting the top floor" or (out == "Training" and "training on the top Training floor" or "climbing"))
 			mode = out
 		else
 			why = "Survival unlocks at Floor 40, climbing first"
@@ -26678,7 +26685,7 @@ end
 function hub.arena.joinTick(info)
 	LPH_ATTRIBUTES(VM(NONE))
 	local a = hub.arena
-	if hub.settings.arenaSurvivalJoin == false then
+	if hub.settings.arenaPrivateLobby == true or hub.settings.arenaSurvivalJoin == false then
 		return false
 	end
 	if a.joinJob ~= game.JobId then
@@ -26703,6 +26710,9 @@ function hub.arena.joinTick(info)
 			a.nextJoin = os.clock() + 5
 			local id = best.id
 			task.spawn(function()
+				if hub.settings.arenaPrivateLobby == true or hub.settings.arenaSurvivalJoin == false then
+					return
+				end
 				local ok = invoke("request_join_lobby", id)
 				if not ok then
 					a.joinSkip[id] = true
@@ -26929,6 +26939,9 @@ function hub.arena.lobbyTick()
 	if os.clock() >= a.nextOpen then
 		a.nextOpen = os.clock() + 6
 		local args = mode == "survival" and { difficulty = "Hard", mode = "survival" } or { difficulty = "Hard", floor = floor, mode = mode }
+		if hub.settings.arenaPrivateLobby == true then
+			args.friends_only = true
+		end
 		local result = invoke("open_arena_portal", args)
 		if result then
 			a.openFails = 0
@@ -35047,7 +35060,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v502",
+		VERSION = "v504",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -38089,6 +38102,18 @@ local function buildUi()
 			hub.arena.state = value and "Waiting for the lobby" or "Off"
 		end,
 	})
+	ui.arenaLeft:Toggle({
+		Name = "Private Lobby",
+		Default = hub.settings.arenaPrivateLobby == true,
+		Callback = function(value)
+			if not ui.suppress then
+				setFlag("arenaPrivateLobby", value == true)
+				hub.arena.joinGiveUpUntil = 0
+				hub.arena.joinSince = nil
+			end
+		end,
+	})
+	ui.arenaLeft:Label({ Text = "Applies to new Stadium rooms. Skips public Survival rooms while enabled." })
 	ui.arenaLeft:Toggle({
 		Name = "Training: Use Order Auto Play (not the game's Auto)",
 		Default = hub.settings.arenaOwnTraining ~= false,
@@ -43015,6 +43040,7 @@ if not hub.alive then
 	return
 end
 loadConfig()
+hub.unitCare.calState = hub.settings.autoCalendar and "Waiting for the lobby" or "Off"
 hub.reconnect = { lobby = 8304191830, busy = false, handled = false }
 function hub.reconnect.moving()
 	LPH_ATTRIBUTES(VM(NONE))
