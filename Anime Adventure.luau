@@ -26451,9 +26451,7 @@ function hub.arena.teamMates()
 	for _, name in ipairs(hub.party.pickedList()) do
 		local beat = hub.party.alive(name)
 		local keys = hub.party.survivalCount(beat)
-		if keys then
-			table.insert(list, { name = name, keys = keys, beat = beat })
-		end
+		table.insert(list, { name = name, keys = keys, beat = beat })
 	end
 	return list
 end
@@ -26492,7 +26490,8 @@ function hub.arena.teamReady(room)
 		end
 	end
 	want = math.min(want, 3)
-	if a.teamRoomName ~= room.Name then
+	if a.teamRoom ~= room then
+		a.teamRoom = room
 		a.teamRoomName = room.Name
 		a.teamRoomSince = os.clock()
 	end
@@ -26503,6 +26502,71 @@ function hub.arena.teamReady(room)
 	end
 	a.say(string.format("Heaven's Stadium: Survival team host, waiting for teammates %d/%d (start in %ds)", have, want, math.max(0, math.floor(limit - waited))))
 	return false
+end
+
+function hub.arena.followSurvival()
+	LPH_ATTRIBUTES(VM(NONE))
+	local a, party = hub.arena, hub.party
+	if not a.teamOn() or not party.rotateFollow or party.rotateHold or party.waitLeader or not party.inParty() or party.isOwner() then
+		return false
+	end
+	if hub.joining or os.clock() < (a.followAt or 0) then
+		return true
+	end
+	a.followAt = os.clock() + 1
+	local name = tostring(hub.settings.arenaHostTurn or "")
+	local leader = nil
+	for _, member in ipairs(party.members()) do
+		if string.lower(member.Name) == string.lower(name) and member:GetAttribute("PartyOwnerId") == member.UserId then
+			leader = member
+			break
+		end
+	end
+	local beat = leader and party.turnBeat(name)
+	local selected = false
+	for _, picked in ipairs(party.pickedList()) do
+		if string.lower(picked) == string.lower(name) then
+			selected = true
+			break
+		end
+	end
+	if not leader or not selected or not beat or not beat.lead or beat.place ~= game.PlaceId then
+		a.say("Survival: waiting for the selected party leader")
+		return true
+	end
+	local joined = a.joinedRoom()
+	if joined then
+		local owner = joined:FindFirstChild("Owner")
+		a.say(owner and owner.Value == leader and "Survival: in the room of @" .. name or "Survival: already inside another room")
+		return true
+	end
+	if a.room() then
+		a.say("Survival: waiting for the current room to close")
+		return true
+	end
+	if not a.inArenaLobby() then
+		local info = a.info()
+		if info and info.survival and os.clock() >= a.nextEnter then
+			a.nextEnter = os.clock() + 20
+			lobbyPlan.carrySlots(lobbyPlan.transitionSlots())
+			invoke("arena_lobby_enter", info.floor)
+		end
+		return true
+	end
+	a.lobbyFetch()
+	if a.lobbyListAt and os.clock() - a.lobbyListAt <= 6 then
+		for _, room in ipairs(a.lobbyList or {}) do
+			if type(room) == "table" and type(room.id) == "string" and room.id ~= "" and tonumber(room.host) == leader.UserId and not room.kicked and (tonumber(room.players) or 0) < (tonumber(room.max) or 4) then
+				a.followAt = os.clock() + 5
+				a.lobbyListAt = nil
+				a.say("Survival: joining @" .. name)
+				invoke("request_join_lobby", room.id)
+				return true
+			end
+		end
+	end
+	a.say("Survival: waiting for @" .. name .. " to open a room")
+	return true
 end
 
 function hub.arena.joinTick(info)
@@ -31684,6 +31748,11 @@ function lobbyPlan.lobbyTick(myLobby)
 		end
 		return
 	end
+	if hub.party and hub.party.rotateFollow and hub.arena.followSurvival() then
+		hub.party.idleSince = nil
+		lobbyPlan.current = "Survival (following party host)"
+		return
+	end
 	if hub.party and (hub.party.waitLeader or hub.party.follower() or (hub.party.waitLeader == nil and hub.party.followOn() and (hub.settings.partyLastLeader or "") ~= "")) then
 		hub.party.idleSince = hub.party.idleSince or os.clock()
 		local idleLimit = math.max(hub.party.waitLimit() + 120, 420)
@@ -34847,7 +34916,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v494",
+		VERSION = "v495",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -37906,7 +37975,7 @@ local function buildUi()
 		end,
 	})
 	ui.arenaLeft:Toggle({
-		Name = "Auto Join Team For Survival",
+		Name = "Survival: Join Public Rooms (Solo)",
 		Default = hub.settings.arenaSurvivalJoin ~= false,
 		Callback = function(value)
 			if not ui.suppress then
@@ -37926,7 +37995,7 @@ local function buildUi()
 			end
 		end,
 	})
-	ui.arenaLeft:Label({ Text = "Enable on every account. Select the same team (up to 4 total). The host uses all remaining runs, then passes to the next available player." })
+	ui.arenaLeft:Label({ Text = "Enable on every account. Select the same Party Members (4 players total). Join only the current host. At 0 runs, the next player opens. The host starts when everyone joins or the timer ends." })
 	ui.arenaLeft:Slider({
 		Name = "Survival Host Waits For Team (sec)",
 		Minimum = 10,
