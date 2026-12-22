@@ -9393,7 +9393,7 @@ local function upgradeCost(model, fallbackId)
 	LPH_ATTRIBUTES(VM(NONE))
 	local stats = model:FindFirstChild("_stats")
 	local info = unitData(modelUnitId(model)) or unitData(fallbackId)
-	if not stats or not info then
+	if not stats then
 		return nil
 	end
 	local level = stats:FindFirstChild("upgrade")
@@ -9402,13 +9402,24 @@ local function upgradeCost(model, fallbackId)
 	if maxLevel and tonumber(maxLevel.Value) and current >= tonumber(maxLevel.Value) then
 		return "max"
 	end
-	local steps = type(info.upgrade) == "table" and info.upgrade or nil
-	local step = steps and steps[current + 1]
+	local steps = info and type(info.upgrade) == "table" and info.upgrade or nil
+	local step = steps and (steps[current + 1] or steps[tostring(current + 1)])
+	if (type(step) ~= "table" or tonumber(step.cost) == nil) and fallbackId then
+		local fallback = unitData(fallbackId)
+		local other = fallback and fallback.upgrade
+		if type(other) == "table" and other ~= steps then
+			steps = other
+			step = other[current + 1] or other[tostring(current + 1)]
+		end
+	end
 	if type(step) ~= "table" then
 		if maxLevel and tonumber(maxLevel.Value) and current < tonumber(maxLevel.Value) then
 			return nil
 		end
-		return (steps and #steps > 0) and "max" or nil
+		return (steps and (#steps > 0 or (current > 0 and steps[tostring(current)]))) and "max" or nil
+	end
+	if tonumber(step.cost) == nil then
+		return nil
 	end
 	local multiplier = stats:FindFirstChild("upgrade_cost_multiplier")
 	local scale = costRules.capped(costRules.levelScale() * ((multiplier and tonumber(multiplier.Value)) or 1))
@@ -12184,6 +12195,29 @@ local function isFarm(unitId)
 	return info ~= nil and (tonumber(info.farm_amount) or 0) > 0
 end
 
+function autoPlay.focusIncome(unitId, model)
+	LPH_ATTRIBUTES(VM(NONE))
+	if isFarm(unitId) then
+		return true
+	end
+	if model then
+		local stats = model:FindFirstChild("_stats")
+		local live = stats and stats:FindFirstChild("farm_amount")
+		if live and (tonumber(live.Value) or 0) > 0 then
+			return true
+		end
+	end
+	local info = unitData(unitId)
+	if info and type(info.upgrade) == "table" then
+		for _, step in ipairs(info.upgrade) do
+			if type(step) == "table" and (tonumber(step.farm_amount) or 0) > 0 then
+				return true
+			end
+		end
+	end
+	return false
+end
+
 autoPlay.farmSpotGroups = { hoshino = true }
 
 function autoPlay.placeWithFarms(unitId)
@@ -13735,6 +13769,7 @@ function hub.slotUpgrade()
 	end
 	local options = {}
 	local copies = {}
+	local waitingFarm = false
 	local allModels = unitModels()
 	for _, model in ipairs(allModels) do
 		local uuid = modelUuid(model)
@@ -13748,11 +13783,15 @@ function hub.slotUpgrade()
 		local slot = slots[uuid]
 		local config = slot and slotConfig(slot) or { priority = 9, upgradeTo = 99 }
 		local level = modelLevel(model)
-		local focused = hub.settings.focusFarm == true and not autoPlay.farmPlan.lastWave() and not autoPlay.waveReached("sellFarmWave") and modelUnitId(model) ~= nil and isFarm(modelUnitId(model))
+		local focused = hub.settings.focusFarm == true and not autoPlay.farmPlan.lastWave() and not autoPlay.waveReached("sellFarmWave") and modelUnitId(model) ~= nil and autoPlay.focusIncome(modelUnitId(model), model)
 		local goal = slot and autoPlay.goalFor(config, model, copies[uuid]) or (tonumber(config.upgradeTo) or 99)
-		if (focused or (level < goal and not (slot and autoPlay.upgradeLocked(config)))) and (autoPlay.upgradeFails[model] or 0) < 3 then
+		if focused or (level < goal and not (slot and autoPlay.upgradeLocked(config))) then
 			local cost = upgradeCost(model)
-			if type(cost) == "number" then
+			local ready = (autoPlay.upgradeFails[model] or 0) < 3
+			if focused and cost ~= "max" and (not ready or type(cost) ~= "number") then
+				waitingFarm = true
+			end
+			if ready and type(cost) == "number" then
 				table.insert(options, { model = model, cost = cost, level = level, priority = focused and -1 or tonumber(config.priority) or 9 })
 			end
 		end
@@ -13767,6 +13806,10 @@ function hub.slotUpgrade()
 		return a.cost < b.cost
 	end)
 	local pick = options[1]
+	if waitingFarm and (not pick or pick.priority ~= -1) then
+		autoPlay.upgradeNote = "Focus Farm: waiting to retry farm upgrade"
+		return false
+	end
 	if not pick then
 		autoPlay.upgradeNote = "Auto Upgrade: every placed unit is at its Upgrade To"
 		return false
@@ -19430,34 +19473,44 @@ end
 
 function autoPlay.focusAction(entries, placeOrder, roomy, laneWait, upgrade)
 	LPH_ATTRIBUTES(VM(NONE))
-	local first, farm
+	local placement, money
 	for _, entry in ipairs(placeOrder) do
-		if roomy and entry.slot < 100 and #entry.models < entry.cap and not (laneWait and not entry.farm) and os.clock() >= (autoPlay.placeRest[entry.uuid] or 0) and os.clock() >= (autoPlay.placePause or 0) then
-			local action = { kind = "place", entry = entry, cost = entry.cost }
-			if entry.focusFarm then
-				action.why = "Focus Farm"
-				return action
+		if entry.focusFarm and roomy and not (laneWait and not entry.farm) and entry.slot < 100 and #entry.models < entry.cap and os.clock() >= (autoPlay.placeRest[entry.uuid] or 0) and os.clock() >= (autoPlay.placePause or 0) then
+			placement = { kind = "place", entry = entry, cost = entry.cost, why = "Focus Farm" }
+			money = myResource()
+			if not upgrade or (entry.cost or 0) <= money then
+				return placement
 			end
-			first = first or action
+			break
 		end
 	end
 	if not upgrade then
 		return nil
 	end
+	local farm, bestRank, waiting
 	for _, entry in ipairs(entries) do
-		if entry.focusFarm then
+		if entry.focusFarm and not entry.sellingNow then
+			local rank = entry.farmPriority or 99
 			for _, model in ipairs(entry.models) do
-				if (autoPlay.upgradeFails[model] or 0) < 3 then
-					local cost = upgradeCost(model, entry.unitId)
-					if type(cost) == "number" and (not farm or cost < farm.cost) then
+				local cost = upgradeCost(model, entry.unitId)
+				if cost ~= "max" then
+					if (autoPlay.upgradeFails[model] or 0) >= 3 then
+						waiting = "Focus Farm: retrying farm upgrade after cooldown"
+					elseif type(cost) ~= "number" then
+						waiting = "Focus Farm: waiting for farm upgrade cost"
+					elseif (not farm or rank < bestRank or (rank == bestRank and cost < farm.cost)) then
+						bestRank = rank
 						farm = { kind = "upgrade", entry = entry, model = model, cost = cost, level = modelLevel(model), why = "Focus Farm" }
 					end
 				end
 			end
 		end
 	end
-	if farm and first and hub.settings.placeAllFirst ~= false then
-		return first
+	if placement and (not farm or farm.cost > money) then
+		return placement
+	end
+	if not farm and waiting then
+		return { kind = "idle", text = waiting }
 	end
 	return farm
 end
@@ -19498,8 +19551,12 @@ local function nextAction()
 		covered[entry.uuid] = true
 	end
 	local orphans = {}
+	local focusFarm = hub.settings.focusFarm == true and not autoPlay.farmPlan.lastWave()
 	for _, model in ipairs(unitModels()) do
 		local uuid = modelUuid(model)
+		if not uuid and focusFarm and autoPlay.focusIncome(modelUnitId(model), model) then
+			uuid = model
+		end
 		if uuid and not covered[uuid] then
 			if not orphans[uuid] then
 				local unitId = modelUnitId(model)
@@ -19509,10 +19566,19 @@ local function nextAction()
 			table.insert(orphans[uuid].models, model)
 		end
 	end
-	local focusFarm = hub.settings.focusFarm == true and not autoPlay.farmPlan.lastWave()
 	if focusFarm then
 		for _, entry in ipairs(entries) do
-			if entry.farm and entry.slot < 100 then
+			local income = entry.farm or autoPlay.focusIncome(entry.unitId)
+			if not income then
+				for _, model in ipairs(entry.models) do
+					if autoPlay.focusIncome(modelUnitId(model), model) then
+						income = true
+						break
+					end
+				end
+			end
+			if income then
+				entry.farmPriority = tonumber(entry.config.priority) or 99
 				entry.config = table.clone(entry.config)
 				entry.config.priority = 0
 				entry.config.placeOrder = 0
@@ -19623,6 +19689,7 @@ local function nextAction()
 	for _, entry in ipairs(entries) do
 		local sellWave = tonumber(entry.config and entry.config.sellWave) or 0
 		if sellWave > 0 and waveNow >= sellWave then
+			entry.sellingNow = true
 			entry.cap = 0
 			for _, model in ipairs(entry.models) do
 				if (autoPlay.waveSold[model] or 0) < 3 then
@@ -21109,16 +21176,25 @@ function autoPlay.waveSolo()
 	local money = myResource()
 	local pick, pickCost, pickId = nil, nil, nil
 	local focus = hub.settings.focusFarm and not lastWave and not sellFarm
+	local waitingFarm = false
 	for _, model in ipairs(unitModels()) do
 		local unitId = modelUnitId(model)
-		if unitId and not (lastWave and isFarm(unitId)) and (autoPlay.upgradeFails[model] or 0) < 3 then
+		if unitId and not (lastWave and isFarm(unitId)) then
 			local cost = upgradeCost(model, unitId)
-			local preferred = focus and isFarm(unitId) or false
-			local current = focus and pickId and isFarm(pickId) or false
-			if type(cost) == "number" and (not pick or (preferred and not current) or (preferred == current and cost < pickCost)) then
+			local preferred = focus and autoPlay.focusIncome(unitId, model) or false
+			local current = focus and pickId and autoPlay.focusIncome(pickId, pick) or false
+			local ready = (autoPlay.upgradeFails[model] or 0) < 3
+			if preferred and cost ~= "max" and (not ready or type(cost) ~= "number") then
+				waitingFarm = true
+			end
+			if ready and type(cost) == "number" and (not pick or (preferred and not current) or (preferred == current and cost < pickCost)) then
 				pick, pickCost, pickId = model, cost, unitId
 			end
 		end
+	end
+	if waitingFarm and (not pick or not autoPlay.focusIncome(pickId, pick)) then
+		autoPlay.state = "Focus Farm: waiting to retry farm upgrade"
+		return 0.5
 	end
 	if not pick then
 		return nil
@@ -34545,7 +34621,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v488",
+		VERSION = "v490",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -38852,7 +38928,7 @@ local function buildUi()
 			end
 		end,
 	})
-	autoPlayLeft:Label({ Text = "Focus Farm saves for farm upgrades before damage upgrades. Place All Units First still applies." })
+	autoPlayLeft:Label({ Text = "Focus Farm places farms first, then upgrades them by Priority before placing other units. Requires Auto Upgrade." })
 	autoPlayLeft:Label({ Text = "Set each unit's Place Order, count and map spot in its slot below (Team). A unit with a map spot is placed as close to that spot as the game allows." })
 	autoPlayLeft:Header({ Text = "Upgrade" })
 	autoPlayLeft:Toggle({
