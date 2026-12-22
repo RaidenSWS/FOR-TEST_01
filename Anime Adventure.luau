@@ -5767,12 +5767,6 @@ function hub.unitTrack.mine(child)
 	local owner = stats and stats:FindFirstChild("player")
 	local value = owner and owner.Value
 	if value == nil or value == "" then
-		local first = track.seen[child]
-		if not first then
-			track.seen[child] = os.clock()
-		elseif os.clock() - first > 6 then
-			track.verdict[child] = false
-		end
 		return false
 	end
 	local result = (value == LocalPlayer or value == LocalPlayer.Name) and not isSummon(child)
@@ -5928,6 +5922,42 @@ local function baseUnitId(name)
 	return string.match(tostring(name), "^[^:]+") or tostring(name)
 end
 
+function hub.unitTrack.collectionId(uuid, session)
+	LPH_ATTRIBUTES(VM(NONE))
+	if type(uuid) ~= "string" or uuid == "" then
+		return nil
+	end
+	local track = hub.unitTrack
+	if not track.identities or track.identityRound ~= hub.round then
+		track.identities = {}
+		track.identityRound = hub.round
+	end
+	local saved = track.identities[uuid]
+	if saved and os.clock() < saved.nextRead then
+		return saved.id
+	end
+	local id = nil
+	if session then
+		local ok, unit = pcall(function()
+			return session.collection:get_unit_by_uuid(uuid)
+		end)
+		if ok and type(unit) == "table" and type(unit.unit_id) == "string" and unit.unit_id ~= "" then
+			id = unit.unit_id
+		end
+	end
+	local now = os.clock()
+	if id then
+		track.identities[uuid] = { id = id, nextRead = now + 0.5, expires = now + 5 }
+		return id
+	end
+	if saved and now < saved.expires then
+		saved.nextRead = math.min(now + 0.2, saved.expires)
+		return saved.id
+	end
+	track.identities[uuid] = nil
+	return nil
+end
+
 local function equippedUnits()
 	LPH_ATTRIBUTES(VM(NONE))
 	local result = { uuidToId = {}, idToUuid = {}, count = 0 }
@@ -5946,16 +5976,8 @@ local function equippedUnits()
 		local view = main and main:FindFirstChild("View")
 		local world = view and view:FindFirstChild("WorldModel")
 		local model = world and world:FindFirstChildOfClass("Model")
-		local id = nil
-		if type(uuid) == "string" and session then
-			local ok, unit = pcall(function()
-				return session.collection:get_unit_by_uuid(uuid)
-			end)
-			if ok and type(unit) == "table" and type(unit.unit_id) == "string" then
-				id = unit.unit_id
-			end
-		end
-		if not id and model then
+		local id = hub.unitTrack.collectionId(uuid, session)
+		if not id and model and not tonumber(model.Name) then
 			id = baseUnitId(model.Name)
 		end
 		if type(uuid) == "string" and id then
@@ -6856,7 +6878,10 @@ local function unitData(id)
 		local ok, data = pcall(function()
 			return require(ReplicatedStorage.src.Data.Units)
 		end)
-		hub.unitsData = (ok and type(data) == "table") and data or {}
+		if not ok or type(data) ~= "table" then
+			return nil
+		end
+		hub.unitsData = data
 	end
 	return id and hub.unitsData[id] or nil
 end
@@ -6865,7 +6890,20 @@ local function modelUnitId(model)
 	LPH_ATTRIBUTES(VM(NONE))
 	local stats = model:FindFirstChild("_stats")
 	local idValue = stats and stats:FindFirstChild("id")
-	return idValue and tostring(idValue.Value) or baseUnitId(model.Name)
+	local id = idValue and tostring(idValue.Value) or ""
+	local uuid = modelUuid(model)
+	if uuid and uuid ~= "" and ownedByMe(model) and not isSummon(model) then
+		local original = hub.unitTrack.collectionId(uuid, hub.session)
+		local info = original and unitData(original)
+		if info and ((tonumber(info.farm_amount) or 0) > 0 or not unitData(id)) then
+			return original
+		end
+	end
+	if id ~= "" then
+		local base = baseUnitId(id)
+		return not unitData(id) and unitData(base) and base or id
+	end
+	return baseUnitId(model.Name)
 end
 
 local function ownedWithUuid(uuid)
@@ -12157,15 +12195,7 @@ local function teamUnits()
 			local uuid = slotFrame:GetAttribute("_equipped_frame_unit_uuid")
 			local slot = tonumber(slotFrame.Name)
 			if type(uuid) == "string" and slot then
-				local unitId = nil
-				if session then
-					local ok, unit = pcall(function()
-						return session.collection:get_unit_by_uuid(uuid)
-					end)
-					if ok and type(unit) == "table" then
-						unitId = unit.unit_id
-					end
-				end
+				local unitId = hub.unitTrack.collectionId(uuid, session)
 				if not unitId then
 					local main = slotFrame:FindFirstChild("Main")
 					local view = main and main:FindFirstChild("View")
@@ -13761,7 +13791,7 @@ function hub.macroAutoUpgrade(play, events)
 	return hub.slotUpgrade()
 end
 
-function hub.slotUpgrade()
+function hub.slotUpgrade(farmOnly)
 	LPH_ATTRIBUTES(VM(NONE))
 	local slots = {}
 	for _, entry in ipairs(autoPlay.team or {}) do
@@ -13785,7 +13815,7 @@ function hub.slotUpgrade()
 		local level = modelLevel(model)
 		local focused = hub.settings.focusFarm == true and not autoPlay.farmPlan.lastWave() and not autoPlay.waveReached("sellFarmWave") and modelUnitId(model) ~= nil and autoPlay.focusIncome(modelUnitId(model), model)
 		local goal = slot and autoPlay.goalFor(config, model, copies[uuid]) or (tonumber(config.upgradeTo) or 99)
-		if focused or (level < goal and not (slot and autoPlay.upgradeLocked(config))) then
+		if focused or (not farmOnly and level < goal and not (slot and autoPlay.upgradeLocked(config))) then
 			local cost = upgradeCost(model)
 			local ready = (autoPlay.upgradeFails[model] or 0) < 3
 			if focused and cost ~= "max" and (not ready or type(cost) ~= "number") then
@@ -17994,7 +18024,20 @@ function hub.party.turnPlan(inParty, others, owner, ownerPlayer)
 		party.setTurn(ownerPlayer.Name)
 		return "hold"
 	end
-	for _, name in ipairs(ring) do
+	local offset = 0
+	if survival and inParty then
+		local previous = owner and me or ownerPlayer and ownerPlayer.Name
+		if previous and counts[string.lower(previous)] == 0 then
+			for index, name in ipairs(ring) do
+				if string.lower(name) == string.lower(previous) then
+					offset = index
+					break
+				end
+			end
+		end
+	end
+	for step = 1, #ring do
+		local name = ring[(offset + step - 1) % #ring + 1]
 		local key = string.lower(name)
 		if usable(key) and (counts[key] or 0) > 0 then
 			pick = name
@@ -19576,6 +19619,7 @@ end
 
 local function nextAction()
 	LPH_ATTRIBUTES(VM(NONE))
+	local focusFarm = hub.settings.focusFarm == true and not autoPlay.farmPlan.lastWave() and not autoPlay.waveReached("sellFarmWave") and not autoPlay.waveReached("sellAllWave")
 	local entries = {}
 	for _, entry in ipairs(teamUnits()) do
 		local config = slotConfig(entry.slot)
@@ -19597,7 +19641,15 @@ local function nextAction()
 					entry.cap = math.min(entry.cap, autoPlay.gameCap(entry.unitId, entry.uuid) - food)
 				end
 			end
-			if autoPlay.waveLocked(config) or autoPlay.blocked[entry.uuid] or autoPlay.consumed[entry.uuid] or autoPlay.griffin.reserved(entry) then
+			local earlyFarm = focusFarm and config.place and autoPlay.focusIncome(entry.unitId)
+			local blocked = autoPlay.blocked[entry.uuid]
+			if earlyFarm and type(blocked) == "number" and os.clock() >= blocked then
+				autoPlay.blocked[entry.uuid] = nil
+				autoPlay.fails[entry.uuid] = 0
+				blocked = nil
+			end
+			local retryLater = focusFarm and (autoPlay.fails and autoPlay.fails[entry.uuid] or 0) >= 3 and os.clock() < (autoPlay.placeRest[entry.uuid] or 0)
+			if (not earlyFarm and autoPlay.waveLocked(config)) or blocked or retryLater or autoPlay.consumed[entry.uuid] or autoPlay.griffin.reserved(entry) then
 				entry.cap = math.min(entry.cap, #entry.models)
 			end
 			entry.cost = costRules.spawn((unitData(entry.unitId) or {}).cost)
@@ -19610,11 +19662,29 @@ local function nextAction()
 		covered[entry.uuid] = true
 	end
 	local orphans = {}
-	local focusFarm = hub.settings.focusFarm == true and not autoPlay.farmPlan.lastWave()
 	for _, model in ipairs(unitModels()) do
 		local uuid = modelUuid(model)
-		if not uuid and focusFarm and autoPlay.focusIncome(modelUnitId(model), model) then
-			uuid = model
+		if focusFarm and not covered[uuid] and autoPlay.focusIncome(modelUnitId(model), model) then
+			local id = modelUnitId(model)
+			local unidentified = not unitData(id)
+			local match = nil
+			for _, entry in ipairs(entries) do
+				if entry.slot < 100 and (entry.unitId == id or unidentified) and autoPlay.focusIncome(entry.unitId) then
+					if match then
+						match = nil
+						break
+					end
+					match = entry
+				end
+			end
+			if match then
+				if not table.find(match.models, model) then
+					table.insert(match.models, model)
+				end
+				uuid = match.uuid
+			elseif not uuid or uuid == "" then
+				uuid = model
+			end
 		end
 		if uuid and not covered[uuid] then
 			if not orphans[uuid] then
@@ -19642,6 +19712,7 @@ local function nextAction()
 				entry.config.priority = 0
 				entry.config.placeOrder = 0
 				entry.config.upgradeTo = 99
+				entry.config.placeWave = 1
 				entry.config.upgradeWave = 1
 				entry.focusFarm = true
 			end
@@ -21432,6 +21503,28 @@ function autoPlay.sandRelocate()
 	return nil
 end
 
+function autoPlay.mapFarmUpgrade()
+	LPH_ATTRIBUTES(VM(NONE))
+	if not hub.settings.focusFarm or not hub.settings.autoPlayUpgrade or autoPlay.waveReached("sellAllWave") or autoPlay.waveReached("sellFarmWave") or autoPlay.farmPlan.lastWave() then
+		return false
+	end
+	local now = os.clock()
+	if autoPlay.mapWaitRound ~= hub.round or not autoPlay.mapWaitAt then
+		autoPlay.mapWaitRound = hub.round
+		autoPlay.mapWaitAt = now
+	end
+	if now - autoPlay.mapWaitAt < 10 or now < (autoPlay.mapFarmNext or 0) or now < (autoPlay.fusingUntil or 0) then
+		return false
+	end
+	autoPlay.mapFarmNext = now + 1
+	local ok, did = pcall(hub.slotUpgrade, true)
+	if ok and did then
+		autoPlay.state = autoPlay.upgradeNote
+		return true
+	end
+	return false
+end
+
 local function autoPlayTick()
 	LPH_ATTRIBUTES(VM(NONE))
 	if not hub.settings.autoPlay then
@@ -21482,6 +21575,9 @@ local function autoPlayTick()
 		return 1
 	end
 	if autoPlay.building and not autoPlay.quickReady then
+		if autoPlay.mapFarmUpgrade() then
+			return 0.3
+		end
 		autoPlay.state = "Reading the map, " .. #(autoPlay.newCandidates or {}) .. " spots so far"
 		return 0.3
 	end
@@ -21520,13 +21616,20 @@ local function autoPlayTick()
 		end
 	end
 	if autoPlay.building and not autoPlay.quickReady then
+		if autoPlay.mapFarmUpgrade() then
+			return 0.3
+		end
 		autoPlay.state = "Reading the map, " .. #(autoPlay.newCandidates or {}) .. " spots so far"
 		return 0.3
 	end
 	if #autoPlay.candidates == 0 then
+		if autoPlay.mapFarmUpgrade() then
+			return 0.3
+		end
 		autoPlay.state = autoPlay.buildInfo or "Reading the map"
 		return 2
 	end
+	autoPlay.mapWaitAt = nil
 	autoPlay.skillsLive = os.clock()
 	pcall(autoPlay.laneSeenTick)
 	if os.clock() < (autoPlay.fusingUntil or 0) then
@@ -21684,8 +21787,8 @@ local function autoPlayTick()
 			autoPlay.state = "Reading the map, waiting for a spot for " .. unitName(entry.unitId)
 			return 0.3
 		end
-		autoPlay.blocked[entry.uuid] = true
-		autoPlay.state = ((autoPlay.spotKinds(entry.unitId)) and "No free hill spot for " or "No free spot for ") .. unitName(entry.unitId)
+		autoPlay.blocked[entry.uuid] = entry.focusFarm and (os.clock() + 12) or true
+		autoPlay.state = ((autoPlay.spotKinds(entry.unitId)) and "No free hill spot for " or "No free spot for ") .. unitName(entry.unitId) .. (entry.focusFarm and ", retry in 12s" or "")
 		return 0.5
 	end
 	local spotRadius = tonumber((unitData(entry.unitId) or {}).override_hitbox_radius) or 1.87
@@ -21752,8 +21855,8 @@ local function autoPlayTick()
 		autoPlay.placePause = os.clock() + math.clamp(autoPlay.searchTime or 0, 0.5, 2)
 		autoPlay.placeRest[entry.uuid] = os.clock() + ((fails >= 12 and 10) or (refused and 0.6) or 2)
 		if fails >= 25 then
-			autoPlay.blocked[entry.uuid] = true
-			autoPlay.state = "Stopped placing " .. unitName(entry.unitId) .. ": " .. tostring(refused or "no spot worked")
+			autoPlay.blocked[entry.uuid] = entry.focusFarm and (os.clock() + 30) or true
+			autoPlay.state = (entry.focusFarm and "Retry in 30s: " or "Stopped placing ") .. unitName(entry.unitId) .. ": " .. tostring(refused or "no spot worked")
 		else
 			autoPlay.state = label .. " did not appear, retry " .. tostring(fails) .. "/25" .. (refused and (": " .. tostring(refused)) or "")
 		end
@@ -23094,7 +23197,10 @@ local function autoPlayStatusText()
 			local buffCap = buffLoop.isBuffUnit(entry.unitId) and math.floor(tonumber(hub.settings.buffUnitCap) or 4) or nil
 			local count = #placedByUuid(entry.uuid)
 			local note = ""
-			if autoPlay.waveLocked(config) then
+			local focused = config.place and hub.settings.focusFarm and autoPlay.focusIncome(entry.unitId)
+			if focused then
+				note = " Focus Farm W1"
+			elseif autoPlay.waveLocked(config) then
 				note = " from W" .. config.placeWave
 			elseif buffCap and buffCap < cap then
 				cap = buffCap
@@ -23108,7 +23214,7 @@ local function autoPlayStatusText()
 			elseif gameCap and cap == gameCap then
 				note = " game max"
 			end
-			if autoPlay.upgradeLocked(config) then
+			if not focused and autoPlay.upgradeLocked(config) then
 				note = note .. " up from W" .. config.upgradeWave
 			end
 			table.insert(parts, unitName(entry.unitId) .. " " .. count .. "/" .. cap .. note)
@@ -34128,21 +34234,16 @@ end
 	if type(dashToken) == "string" and dashToken:match("^[%w_]+$") then
 		table.insert(lines, "env.OrderHubDashToken = \"" .. dashToken .. "\"")
 	end
-	table.insert(lines, "task.spawn(function()")
-	table.insert(lines, "\tfor extra = 1, 2 do")
-	table.insert(lines, "\t\ttask.wait(90)")
-	table.insert(lines, "\t\tif env.AnimeAdventureHub then return end")
-	table.insert(lines, "\t\tpcall(function() loadstring(game:HttpGet(\"" .. hub.autoExec.loader .. "\"))() end)")
-	table.insert(lines, "\tend")
-	table.insert(lines, "end)")
 	table.insert(lines, "for attempt = 1, 4 do")
 	table.insert(lines, "\tlocal okGet, body = pcall(function() return game:HttpGet(\"" .. hub.autoExec.loader .. "\") end)")
-	table.insert(lines, "\tlocal chunk = okGet and type(body) == \"string\" and #body > 100 and loadstring(body)")
-	table.insert(lines, "\tif chunk then")
-	table.insert(lines, "\t\tlocal okRun = pcall(chunk)")
-	table.insert(lines, "\t\tif okRun or env.AnimeAdventureHub then break end")
+	table.insert(lines, "\tif okGet then")
+	table.insert(lines, "\t\tlocal chunk = type(body) == \"string\" and #body > 100 and loadstring(body)")
+	table.insert(lines, "\t\tif not chunk then return end")
+	table.insert(lines, "\t\tif env.AnimeAdventureHub and env.AnimeAdventureHub.alive then return end")
+	table.insert(lines, "\t\tpcall(chunk)")
+	table.insert(lines, "\t\treturn")
 	table.insert(lines, "\tend")
-	table.insert(lines, "\ttask.wait(3 * attempt)")
+	table.insert(lines, "\tif attempt < 4 then task.wait(3 * attempt) end")
 	table.insert(lines, "end")
 	return table.concat(lines, "\n")
 end
@@ -34916,7 +35017,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v495",
+		VERSION = "v500",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -39223,7 +39324,7 @@ local function buildUi()
 			end
 		end,
 	})
-	autoPlayLeft:Label({ Text = "Focus Farm upgrades farms before damage units. Place All Units First still controls placement. Requires Auto Upgrade." })
+	autoPlayLeft:Label({ Text = "Focus Farm starts enabled farms at Wave 1 and upgrades them before damage. Place All Units First still applies. Enable Auto Upgrade to upgrade." })
 	autoPlayLeft:Label({ Text = "Set each unit's Place Order, count and map spot in its slot below (Team). A unit with a map spot is placed as close to that spot as the game allows." })
 	autoPlayLeft:Header({ Text = "Upgrade" })
 	autoPlayLeft:Toggle({
@@ -39361,6 +39462,11 @@ local function buildUi()
 				entry = item
 			end
 		end
+		if entry and hub.settings.focusFarm and autoPlay.focusIncome(entry.unitId) then
+			config = table.clone(config)
+			config.placeWave = 1
+			config.upgradeWave = 1
+		end
 		local spreadOn = entry ~= nil and autoPlay.spreadOn(config, entry.unitId)
 		local goals = autoPlay.copyGoals(config)
 		local levelText = "Lv" .. tostring(config.upgradeTo)
@@ -39371,7 +39477,7 @@ local function buildUi()
 			end
 			levelText = "Lv " .. table.concat(parts, "/") .. (#goals < config.max and ("/" .. tostring(config.upgradeTo)) or "")
 		end
-		return string.format("P%d ยท x%d ยท %s", config.priority, config.max, levelText) .. (config.pathPct > 0 and (" ยท Path " .. config.pathPct .. "%") or "") .. (config.placeWave > 1 and (" ยท W" .. config.placeWave) or "") .. (config.upgradeWave > 1 and (" ยท Up W" .. config.upgradeWave) or "") .. (config.sellWave > 0 and (" ยท Sell W" .. config.sellWave) or "") .. (config.target ~= "Default" and (" ยท " .. config.target) or "") .. (config.sellMax ~= "Off" and " ยท Sell Max" or "") .. (spreadOn and " ยท Spread" or "") .. ((entry and config.hybrid ~= "Auto" and (unitData(entry.unitId) or {}).hybrid_placement == true) and (" ยท " .. config.hybrid) or "")
+		return string.format("P%d \u{b7} x%d \u{b7} %s", config.priority, config.max, levelText) .. (config.pathPct > 0 and (" \u{b7} Path " .. config.pathPct .. "%") or "") .. (config.placeWave > 1 and (" \u{b7} W" .. config.placeWave) or "") .. (config.upgradeWave > 1 and (" \u{b7} Up W" .. config.upgradeWave) or "") .. (config.sellWave > 0 and (" \u{b7} Sell W" .. config.sellWave) or "") .. (config.target ~= "Default" and (" \u{b7} " .. config.target) or "") .. (config.sellMax ~= "Off" and " \u{b7} Sell Max" or "") .. (spreadOn and " \u{b7} Spread" or "") .. ((entry and config.hybrid ~= "Auto" and (unitData(entry.unitId) or {}).hybrid_placement == true) and (" \u{b7} " .. config.hybrid) or "")
 	end
 
 	local function skillText(unitId)
@@ -39835,7 +39941,9 @@ local function buildUi()
 			local name = entry and unitName(entry.unitId) or ("Slot " .. tostring(slot))
 			local summary = entry and slotSummary(slot) or "Empty"
 			local tag = ""
-			if entry and hub.settings.buffLoop and buffLoop.isBuffUnit(entry.unitId) then
+			if entry and config.place and hub.settings.focusFarm and autoPlay.focusIncome(entry.unitId) then
+				tag = "Farm W1"
+			elseif entry and hub.settings.buffLoop and buffLoop.isBuffUnit(entry.unitId) then
 				tag = "Buff"
 			elseif entry and config.skill then
 				tag = config.skillBossOnly and "Boss" or (config.skillWave > 1 and ("W" .. config.skillWave) or "Skill")
@@ -39848,7 +39956,7 @@ local function buildUi()
 			end)
 			ui.teamGrid:SetTile(slot, { Title = name, Subtitle = summary, Tag = tag, Dim = entry == nil or not config.place, Viewport = view, Key = artKey, Placeholder = tostring(slot), Prepare = cleanViewport })
 			local pop = ui.slotPopups[slot]
-			pop.popup:SetHeader({ Title = name, Subtitle = "Slot " .. tostring(slot) .. " ยท " .. summary, Viewport = view, Key = artKey, Placeholder = tostring(slot), Prepare = cleanViewport })
+			pop.popup:SetHeader({ Title = name, Subtitle = "Slot " .. tostring(slot) .. " \u{b7} " .. summary, Viewport = view, Key = artKey, Placeholder = tostring(slot), Prepare = cleanViewport })
 			local spotText = autoPlay.spotText(entry)
 			if pop.spotText ~= spotText then
 				pop.spotText = spotText
@@ -40018,7 +40126,7 @@ local function buildUi()
 	})
 	autoPlayLeft:Label({ Text = "Casts only buff units whose slot has Auto Skill on. Max mode waits until all of that type are placed (up to 3 minutes) before the first cast." })
 	local buffBody = linkPopup(autoPlayLeft, "Buff Settings", function()
-		return (hub.settings.buffLoopMode == buffLoop.modes[2] and "Keep up" or "Max 100%") .. " ยท " .. tostring(math.floor(tonumber(hub.settings.buffUnitCap) or 4)) .. " per type"
+		return (hub.settings.buffLoopMode == buffLoop.modes[2] and "Keep up" or "Max 100%") .. " \u{b7} " .. tostring(math.floor(tonumber(hub.settings.buffUnitCap) or 4)) .. " per type"
 	end, "Buff Loop", "How buff units are cast and how many to place", icons.play)
 	ui.buildYield()
 	buffBody:Header({ Text = "Buff Loop" })
