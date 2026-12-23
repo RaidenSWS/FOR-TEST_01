@@ -4729,6 +4729,7 @@ local defaults = {
 	rogueStatCaps = {},
 	rogueFlat = {},
 	rogueTierRule = "Higher tier first",
+	autoModeTeams = false,
 	modeTeams = {},
 	lobbyOrder = { "Challenge", "Daily Challenge", "Summer Hunt", "Dungeon", "Infinity Mansion", "Portal", "Raid", "Misty Village", "Heaven's Stadium", "Story", "Auto Join" },
 	arenaOn = false,
@@ -24811,106 +24812,9 @@ function lobbyPlan.currentTeam()
 	return nil
 end
 
-function lobbyPlan.transitionSlots()
-	LPH_ATTRIBUTES(VM(NONE))
-	local equipped = lobbyPlan.equipped()
-	if not equipped then
-		return nil
-	end
-	local slots = {}
-	for i = 1, 6 do
-		local id = hub.kai.slotUuid(equipped, i)
-		if not id or id == "" then
-			return nil
-		end
-		slots[i] = id
-	end
-	return slots
-end
-
-function lobbyPlan.transitionDelta(want, have)
-	LPH_ATTRIBUTES(VM(NONE))
-	local mismatch
-	for i, id in ipairs(want) do
-		if have[i] ~= id then
-			if not table.find(have, id) then
-				return i
-			end
-			mismatch = mismatch or i
-		end
-	end
-	return mismatch
-end
-
-function lobbyPlan.carrySlots(slots)
-	LPH_ATTRIBUTES(VM(NONE))
-	local data = false
-	if slots and hub.settings.arenaOn and not hub.settings.killSwapOn and not hub.kai.on then
-		data = { user = LocalPlayer.UserId, at = os.time(), slots = slots, job = game.JobId }
-	end
-	pcall(function()
-		game:GetService("TeleportService"):SetTeleportSetting("OrderHubTeamTransit", data)
-	end)
-end
-
-function lobbyPlan.transit()
-	LPH_ATTRIBUTES(VM(NONE))
-	if lobbyPlan.transitRead then
-		return lobbyPlan.pendingSlots
-	end
-	lobbyPlan.transitRead = true
-	local ok, data = pcall(function()
-		return game:GetService("TeleportService"):GetTeleportSetting("OrderHubTeamTransit")
-	end)
-	if ok and type(data) == "table" and data.job ~= game.JobId and data.user == LocalPlayer.UserId and type(data.at) == "number" and os.time() - data.at < 90 and type(data.slots) == "table" and #data.slots == 6 then
-		lobbyPlan.pendingSlots = data.slots
-		lobbyPlan.carrySlots(nil)
-	end
-	return lobbyPlan.pendingSlots
-end
-
-function lobbyPlan.resumeSlots()
-	LPH_ATTRIBUTES(VM(NONE))
-	local want = lobbyPlan.transit()
-	if not want then
-		return false
-	end
-	local have = lobbyPlan.transitionSlots()
-	if not have or hub.settings.killSwapOn or hub.kai.on or not hub.settings.arenaOn then
-		lobbyPlan.pendingSlots = nil
-		return false
-	end
-	local slot = lobbyPlan.transitionDelta(want, have)
-	if not slot then
-		lobbyPlan.pendingSlots = nil
-		return false
-	end
-	if lobbyPlan.fixingSlots then
-		return true
-	end
-	local session = gameSession()
-	local owned = session and session.collection.collection_profile_data.owned_units
-	for _, id in ipairs(want) do
-		if not owned or not owned[id] then
-			lobbyPlan.pendingSlots = nil
-			return false
-		end
-	end
-	lobbyPlan.fixingSlots = true
-	task.spawn(function()
-		local ok, changed = pcall(hub.kai.equip, want[slot], slot)
-		lobbyPlan.fixingSlots = false
-		lobbyPlan.slotAttempts = (lobbyPlan.slotAttempts or 0) + 1
-		if not ok or not changed or lobbyPlan.slotAttempts >= 6 then
-			lobbyPlan.pendingSlots = nil
-		end
-	end)
-	return true
-end
-
 function lobbyPlan.useTeam(mode)
 	LPH_ATTRIBUTES(VM(NONE))
-	local choice = type(hub.settings.modeTeams) == "table" and hub.settings.modeTeams[mode]
+	local choice = hub.settings.autoModeTeams == true and type(hub.settings.modeTeams) == "table" and hub.settings.modeTeams[mode]
 	local index = tonumber(choice)
 	if not index then
 		return true
@@ -26661,7 +26565,6 @@ function hub.arena.followSurvival()
 		local info = a.info()
 		if info and info.survival and os.clock() >= a.nextEnter then
 			a.nextEnter = os.clock() + 20
-			lobbyPlan.carrySlots(lobbyPlan.transitionSlots())
 			invoke("arena_lobby_enter", info.floor)
 		end
 		return true
@@ -26798,37 +26701,6 @@ function hub.arena.leaveFor(pick)
 	return true
 end
 
-function hub.arena.observeTeam()
-	LPH_ATTRIBUTES(VM(NONE))
-	local a = hub.arena
-	if not hub.settings.arenaOn or hub.kai.on or hub.settings.killSwapOn or hub.finishedAt or game.PlaceId == 8304191830 then
-		return
-	end
-	local here = a.here()
-	if not here or here._heavens_arena_mode ~= "training" then
-		return
-	end
-	local current = lobbyPlan.transitionSlots()
-	if not current then
-		return
-	end
-	if a.teamRound ~= hub.round then
-		a.teamRound = hub.round
-		a.playingSlots = lobbyPlan.transit() or current
-		lobbyPlan.pendingSlots = nil
-		a.initialSlots = current
-		a.changedAt = nil
-	end
-	if lobbyPlan.transitionDelta(a.initialSlots, current) then
-		a.initialSlots = current
-		a.changedAt = os.clock()
-	end
-	if a.changedAt and os.clock() - a.changedAt >= 3 and autoPlay.wave() > 0 then
-		a.playingSlots = current
-		a.changedAt = nil
-	end
-end
-
 function hub.arena.lobbyTick()
 	LPH_ATTRIBUTES(VM(NONE))
 	local a = hub.arena
@@ -26836,10 +26708,6 @@ function hub.arena.lobbyTick()
 		return
 	end
 	a.nextAct = os.clock() + 1
-	if lobbyPlan.resumeSlots() then
-		a.say("Heaven's Stadium: restoring current team before entering")
-		return
-	end
 	local floor, mode, why, healFirst = a.target()
 	if not floor then
 		a.say("Heaven's Stadium: " .. tostring(why or "waiting"))
@@ -26857,7 +26725,6 @@ function hub.arena.lobbyTick()
 				return
 			end
 			task.spawn(function()
-				lobbyPlan.carrySlots(lobbyPlan.transitionSlots())
 				invoke("arena_lobby_enter", floor)
 			end)
 			a.say("Heaven's Stadium: going to the Stadium lobby for " .. label)
@@ -26907,9 +26774,6 @@ function hub.arena.lobbyTick()
 		end
 		if os.clock() >= a.nextStart then
 			a.nextStart = os.clock() + 5
-			if mode == "training" then
-				lobbyPlan.carrySlots(lobbyPlan.transitionSlots())
-			end
 			invoke("request_start_game", room.Name)
 			a.say("Heaven's Stadium: starting " .. label .. (why and (" (" .. why .. ")") or ""))
 		end
@@ -27193,14 +27057,6 @@ function hub.arena.finishAction()
 		a.decided = { at = hub.finishedAt, action = "Back To Lobby", why = hub.finishWhy }
 		return "Back To Lobby"
 	end
-	if here._heavens_arena_mode == "training" and a.playingSlots and not hub.settings.killSwapOn and not hub.kai.on then
-		local current = lobbyPlan.transitionSlots()
-		if current and lobbyPlan.transitionDelta(a.playingSlots, current) then
-			lobbyPlan.carrySlots(a.playingSlots)
-			a.decided = { at = hub.finishedAt, action = "Back To Lobby", why = "Team changed at replay, returning with current team" }
-			return "Back To Lobby"
-		end
-	end
 	local okReplay, replayFloor, replayMode = pcall(core.replay_floor, here, won)
 	if okReplay and replayMode == "climb" and won and os.clock() - hub.finishedAt < 12 then
 		local info = a.info()
@@ -27228,9 +27084,6 @@ function hub.arena.finishAction()
 		a.state = string.format("Heaven's Stadium: %s next", wantMode == "survival" and "Survival" or string.format("%s Floor %d", a.modeLabel(wantMode), wantFloor))
 		a.decided = { at = hub.finishedAt, action = "Replay" }
 		return "Replay"
-	end
-	if here._heavens_arena_mode == "training" then
-		lobbyPlan.carrySlots(a.playingSlots or lobbyPlan.transitionSlots())
 	end
 	hub.finishWhy = why or (wantFloor and string.format("%s Floor %d starts from the Stadium lobby", a.modeLabel(wantMode), wantFloor)) or "next Stadium run starts from the lobby"
 	a.decided = { at = hub.finishedAt, action = "Back To Lobby", why = hub.finishWhy }
@@ -35060,7 +34913,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v504",
+		VERSION = "v505",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -35595,6 +35448,10 @@ hub.dash = (function()
 			dash.state = "No key"
 			return false
 		end
+		if not dash.token() then
+			dash.state = "Dashboard offline: loader credentials missing"
+			return false
+		end
 		if dash.inflight or now < dash.failUntil then
 			return false
 		end
@@ -35622,7 +35479,8 @@ hub.dash = (function()
 			dash.lastPrint = fp
 			body = dash.payload(ev, nil, light)
 		end
-		local list = dash.team()
+		local okTeam, list = pcall(dash.team)
+		list = okTeam and type(list) == "table" and list or {}
 		local tp = teamFingerprint(list)
 		if #list > 0 and (tp ~= dash.teamPrint or body.ev == "load" or body.ev == "finish" or now - dash.teamAt >= dash.TEAM_EVERY) then
 			body.team = list
@@ -35630,7 +35488,10 @@ hub.dash = (function()
 			dash.teamAt = now
 		end
 		if body.ev == "load" or now - dash.invAt >= dash.INV_EVERY then
-			local inv = dash.inventory()
+			local okInv, inv = pcall(dash.inventory)
+			if not okInv then
+				inv = nil
+			end
 			if inv and (#inv.units > 0 or next(inv.items) or #inv.portals > 0) then
 				body.inv = inv
 				dash.invAt = now
@@ -40984,6 +40845,16 @@ local function buildUi()
 	local teamRight = teamTab:Section({ Side = "Right" })
 	ui.buildYield()
 	teamLeft:Header({ Text = "Team Per Mode" })
+	teamLeft:Toggle({
+		Name = "Auto Switch Team Per Mode",
+		Default = hub.settings.autoModeTeams == true,
+		Callback = function(value)
+			if not ui.suppress then
+				setFlag("autoModeTeams", value == true)
+				lobbyPlan.teamTries = {}
+			end
+		end,
+	})
 	ui.teamDropdowns = {}
 	for _, mode in ipairs(autoPlay.modes) do
 		ui.buildYield()
@@ -43467,7 +43338,6 @@ spawnThread(function()
 	while hub.alive do
 		pcall(mainTick)
 		pcall(hub.misty.tick)
-		pcall(hub.arena.observeTeam)
 		pcall(hub.arena.gameAutoTick)
 		pcall(hub.arena.dailyWatch)
 		pcall(hub.arena.placeTick)
