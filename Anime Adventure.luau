@@ -5035,6 +5035,7 @@ function hub.kai.read()
 	cfg.pingId = string.match(type(map.webhookping) == "string" and map.webhookping or "", "%d%d%d%d%d%d%d%d%d%d%d%d%d%d%d+") or ""
 	cfg.ping = cfg.pingId ~= "" and ("<@" .. cfg.pingId .. ">") or ""
 	cfg.sellSummons = map.autosellsummons ~= false
+	cfg.clearSummerSkins = map.deletesummerskinswhenfull ~= false
 	cfg.whiteScreen = kai.truthy(map.whitescreen)
 	cfg.daily = kai.truthy(map.dailychallenge)
 	cfg.claim = map.claimrewards == nil or kai.truthy(map.claimrewards)
@@ -5098,6 +5099,27 @@ function hub.kai.carry()
 		end
 	end
 	return "env.Config = {" .. table.concat(parts, ",") .. "}"
+end
+
+function hub.kai.waitRunning()
+	LPH_ATTRIBUTES(VM(NONE))
+	while hub.alive and hub.farmPaused do
+		task.wait(0.25)
+	end
+	return hub.alive
+end
+
+function hub.kai.togglePause()
+	LPH_ATTRIBUTES(VM(NONE))
+	if not hub.kai.on or not hub.alive then
+		return
+	end
+	hub.farmPaused = not hub.farmPaused
+	if not hub.farmPaused then
+		hub.kai.nextAt = 0
+		hub.stuck.key = nil
+		hub.stuck.lobbyAt = os.clock()
+	end
 end
 
 function hub.kai.baseline()
@@ -5694,6 +5716,9 @@ end
 
 local function invoke(name, ...)
 	LPH_ATTRIBUTES(VM(NONE))
+	if hub.farmPaused then
+		return false, "Farm Stat paused", false
+	end
 	local remote = hub.remotes[name]
 	if not remote or not remote.Parent then
 		local folder = endpointFolder()
@@ -5714,6 +5739,10 @@ local function invoke(name, ...)
 		pcall(genv.AnimeAdventureRecorder3, remote, table.unpack(args, 1, args.n))
 	end
 	task.spawn(function()
+		if hub.farmPaused then
+			packed = table.pack(false, "Farm Stat paused")
+			return
+		end
 		packed = table.pack(pcall(remote.InvokeServer, remote, table.unpack(args, 1, args.n)))
 	end)
 	local untilTime = os.clock() + 10
@@ -33690,10 +33719,119 @@ function hub.kai.skipDaily(reason)
 	pcall(hub.autoExec.requeue)
 end
 
+function hub.kai.summerCandidates(entries, items)
+	LPH_ATTRIBUTES(VM(NONE))
+	local function protected(record, depth)
+		if depth > 6 then
+			return true
+		end
+		for key, value in pairs(record) do
+			local field = string.lower(tostring(key))
+			if value and (field == "_e" or string.find(field, "equip", 1, true) or string.find(field, "lock", 1, true) or string.find(field, "fav", 1, true)) then
+				return true
+			end
+			if type(value) == "table" and protected(value, depth + 1) then
+				return true
+			end
+		end
+		return false
+	end
+	local groups, seen, list = {}, {}, {}
+	for _, entry in pairs(entries) do
+		local id = type(entry) == "table" and entry.item_id
+		local data = type(id) == "string" and string.match(id, "^%w[%w_]*_summer_skin$") and items[id]
+		if type(data) == "table" and data.item_group == "Skins" and type(entry.uuid) == "string" and entry.uuid ~= "" then
+			local rarity = data.rarity
+			if rarity == "Rare" or rarity == "Epic" or rarity == "Legendary" or rarity == "Mythic" then
+				if seen[entry.uuid] then
+					return {}
+				end
+				seen[entry.uuid] = true
+				local group = groups[id] or { count = 0, keep = rarity == "Mythic" and 5 or 0, ids = {} }
+				groups[id] = group
+				group.count += 1
+				if not protected(entry, 0) then
+					table.insert(group.ids, entry.uuid)
+				end
+			end
+		end
+	end
+	for _, group in pairs(groups) do
+		table.sort(group.ids)
+		for index = 1, math.min(#group.ids, group.count - group.keep) do
+			table.insert(list, group.ids[index])
+		end
+	end
+	return list
+end
+
+function hub.kai.freeSummerSkins(message)
+	LPH_ATTRIBUTES(VM(NONE))
+	local kai = hub.kai
+	if not kai.on or not hub.alive or hub.farmPaused or not kai.skinsFull(message) or not kai.cfg.clearSummerSkins then
+		return 0
+	end
+	local items = require(ReplicatedStorage.src.Data.Items)
+	local function inventory()
+		return gameSession().inventory.inventory_profile_data.unique_items
+	end
+	local batch = kai.summerCandidates(inventory(), items)
+	if #batch == 0 or hub.farmPaused or not hub.alive then
+		return 0
+	end
+	local pending = {}
+	for _, uuid in ipairs(batch) do
+		pending[uuid] = true
+	end
+	local freed = 0
+	for start = 1, #batch, 50 do
+		if hub.farmPaused or not hub.alive then
+			break
+		end
+		local current = kai.summerCandidates(inventory(), items)
+		local ids = {}
+		for _, uuid in ipairs(current) do
+			if pending[uuid] and #ids < 50 then
+				table.insert(ids, uuid)
+				pending[uuid] = nil
+			end
+		end
+		if #ids == 0 or hub.farmPaused or not hub.alive then
+			break
+		end
+		local result, _, done = invoke("delete_unique_items", ids)
+		if not done or result == false then
+			break
+		end
+		local untilAt = os.clock() + 3
+		local remaining = #ids
+		repeat
+			task.wait(0.15)
+			local present = {}
+			for _, entry in pairs(inventory()) do
+				if type(entry) == "table" and entry.uuid then
+					present[entry.uuid] = true
+				end
+			end
+			remaining = 0
+			for _, uuid in ipairs(ids) do
+				if present[uuid] then
+					remaining += 1
+				end
+			end
+		until remaining == 0 or os.clock() >= untilAt or hub.farmPaused or not hub.alive
+		freed += #ids - remaining
+		if remaining > 0 then
+			break
+		end
+	end
+	return freed
+end
+
 function hub.kai.skinsFull(message)
 	LPH_ATTRIBUTES(VM(NONE))
 	local text = string.lower(tostring(message or ""))
-	return string.find(text, "skin", 1, true) ~= nil and string.find(text, "is full", 1, true) ~= nil
+	return string.find(text, "skins? inventory is full") ~= nil or string.find(text, "skins? storage is full") ~= nil
 end
 
 function hub.kai.summon(pearls)
@@ -33718,16 +33856,16 @@ function hub.kai.summon(pearls)
 		end
 	end
 	if (hub.lastMessageAt or 0) >= startedAt and hub.kai.skinsFull(hub.lastMessage) then
-		local okFree, freed = pcall(hub.summon.freeSkins)
+		local okFree, freed = pcall(kai.freeSummerSkins, hub.lastMessage)
 		if okFree and (tonumber(freed) or 0) > 0 then
-			kai.setState("Skins inventory full, deleted " .. tostring(freed) .. " skins of the auto sell rarities")
+			kai.setState("Skins inventory full, deleted " .. tostring(freed) .. " Summer skins")
 			return true
 		end
 		kai.summonFails = 0
 		kai.summoning = false
 		kai.summonPauseUntil = os.clock() + 600
 		kai.pauseNote = "skins inventory full, summon paused"
-		kai.setState("Skins inventory full, summon paused 10 min (no auto sell skins to delete)")
+		kai.setState("Skins inventory full, summon paused 10 min (no Summer skins cleared)")
 		return true
 	end
 	kai.summonFails += 1
@@ -34913,7 +35051,7 @@ hub.dash = (function()
 	local dash = {
 		URL = "https://api.imademorder.com/v1/ingest",
 		TOKEN = "",
-		VERSION = "v505",
+		VERSION = "v508",
 		INV_EVERY = 600,
 		TEAM_EVERY = 300,
 		MIN_GAP = 3,
@@ -36852,7 +36990,7 @@ function display.buildFarmStat()
 		end
 	end)
 	local screen = display.make("ScreenGui", { Name = "AnimeAdventureFarmStat", IgnoreGuiInset = true, ResetOnSpawn = false, DisplayOrder = 25, ZIndexBehavior = Enum.ZIndexBehavior.Sibling })
-	local panel = display.make("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(420, 214), BackgroundColor3 = Color3.fromRGB(12, 12, 12), BackgroundTransparency = 0.12, Active = false }, screen)
+	local panel = display.make("Frame", { AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(420, 254), BackgroundColor3 = Color3.fromRGB(12, 12, 12), BackgroundTransparency = 0.12, Active = false }, screen)
 	display.round(panel, 14)
 	display.outline(panel)
 	local chip = display.make("Frame", { Position = UDim2.fromOffset(16, 17), Size = UDim2.fromOffset(3, 14), BackgroundColor3 = display.orange, BorderSizePixel = 0 }, panel)
@@ -36870,7 +37008,19 @@ function display.buildFarmStat()
 	local row = display.make("Frame", { Position = UDim2.fromOffset(0, 120), Size = UDim2.new(1, 0, 0, 74), BackgroundTransparency = 1 }, panel)
 	display.make("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, HorizontalAlignment = Enum.HorizontalAlignment.Center, Padding = UDim.new(0, 10), SortOrder = Enum.SortOrder.LayoutOrder }, row)
 	local scale = display.make("UIScale", { Scale = 1 }, panel)
-	display.farmStat = { gui = screen, statusMain = statusMain, statusSub = statusSub, dot = dot, row = row, cards = {}, clock = clock, scale = scale, rewards = rewards }
+	local pauseButton = display.make("TextButton", {
+		Name = "FarmPause", Position = UDim2.fromOffset(14, 202), Size = UDim2.new(1, -28, 0, 38),
+		BackgroundColor3 = display.orange, BorderSizePixel = 0, Font = Enum.Font.GothamBold,
+		TextColor3 = Color3.fromRGB(16, 16, 16), TextSize = 15, Text = "Pause",
+	}, panel)
+	display.round(pauseButton, 10)
+	connect(pauseButton.Activated, function()
+		if display.farmStat and display.farmStat.gui == screen then
+			hub.kai.togglePause()
+			pcall(display.refreshFarmStat)
+		end
+	end)
+	display.farmStat = { gui = screen, pauseButton = pauseButton, statusMain = statusMain, statusSub = statusSub, dot = dot, row = row, cards = {}, clock = clock, scale = scale, rewards = rewards }
 	local ok = pcall(function()
 		screen.Parent = parent
 	end)
@@ -36895,6 +37045,16 @@ function display.refreshFarmStat()
 		return
 	end
 	view.gui.Enabled = true
+	view.pauseButton.Text = hub.farmPaused and "Resume" or "Pause"
+	view.pauseButton.BackgroundColor3 = hub.farmPaused and Color3.fromRGB(95, 221, 166) or display.orange
+	if hub.farmPaused then
+		view.statusMain.Text = "Farm Stat paused"
+		view.statusSub.Text = "Press Resume to continue"
+		view.rewards.Text = "Rewards: Paused"
+		view.dot.BackgroundTransparency = 0
+		view.clock.Text = display.uptime()
+		return
+	end
 	local level = display.playerLevel()
 	display.fillCards(view.row, view.cards, {
 		{ label = "Level", value = level and tostring(level) or "?" },
@@ -42881,7 +43041,7 @@ end
 function hub.remote.start()
 	spawnThread(function()
 		task.wait(2)
-		while hub.alive do
+		while hub.kai.waitRunning() do
 			pcall(hub.remote.tick)
 			local remote = hub.remote
 			if remote.teleportAt and os.clock() >= remote.teleportAt then
@@ -43002,7 +43162,7 @@ end
 function hub.reconnect.check()
 	LPH_ATTRIBUTES(VM(NONE))
 	local r = hub.reconnect
-	if not hub.alive or r.busy then
+	if hub.farmPaused or not hub.alive or r.busy then
 		return
 	end
 	if not hub.settings.autoReconnect then
@@ -43034,7 +43194,7 @@ function hub.reconnect.check()
 				r.handled = r.denied
 				break
 			end
-			if not hub.alive or not hub.settings.autoReconnect or genv.AnimeAdventureHub ~= hub then
+			if hub.farmPaused or not hub.alive or not hub.settings.autoReconnect or genv.AnimeAdventureHub ~= hub then
 				r.handled = false
 				break
 			end
@@ -43057,7 +43217,7 @@ function hub.reconnect.check()
 				if r.reason == "reconnect" and index == 1 then
 					local remaining = math.clamp(120 - (os.time() - tonumber(last)), 1, 120)
 					task.wait(remaining)
-					if not hub.alive or not hub.settings.autoReconnect or genv.AnimeAdventureHub ~= hub or r.moving() or r.denied or r.read() ~= "reconnect" then
+					if hub.farmPaused or not hub.alive or not hub.settings.autoReconnect or genv.AnimeAdventureHub ~= hub or r.moving() or r.denied or r.read() ~= "reconnect" then
 						r.handled = false
 						break
 					end
@@ -43290,6 +43450,11 @@ end)
 
 spawnThread(function()
 	while hub.alive do
+		if hub.farmPaused then
+			pcall(display.refreshFarmStat)
+			task.wait(0.5)
+			continue
+		end
 		pcall(resolvePending)
 		pcall(refreshMacroStatus)
 		pcall(applyHideName)
@@ -43335,7 +43500,7 @@ spawnThread(function()
 end)
 
 spawnThread(function()
-	while hub.alive do
+	while hub.kai.waitRunning() do
 		pcall(mainTick)
 		pcall(hub.misty.tick)
 		pcall(hub.arena.gameAutoTick)
@@ -43357,7 +43522,7 @@ spawnThread(function()
 end)
 
 spawnThread(function()
-	while hub.alive do
+	while hub.kai.waitRunning() do
 		pcall(hub.slotWorth.refresh)
 		task.wait(2)
 	end
@@ -43372,7 +43537,7 @@ connect(game:GetService("Players").PlayerRemoving, function(player)
 end)
 
 spawnThread(function()
-	while hub.alive do
+	while hub.kai.waitRunning() do
 		local present, started = gameState()
 		if hub.settings.buffLoop and present and started and not hub.finishedAt then
 			pcall(buffLoop.step)
@@ -43388,7 +43553,7 @@ spawnThread(function()
 end)
 
 spawnThread(function()
-	while hub.alive do
+	while hub.kai.waitRunning() do
 		local ok, waitTime = pcall(autoPlayTick)
 		if not ok then
 			hub.autoPlay.state = "Error: " .. tostring(waitTime)
@@ -43398,7 +43563,7 @@ spawnThread(function()
 end)
 
 spawnThread(function()
-	while hub.alive do
+	while hub.kai.waitRunning() do
 		local shown = true
 		pcall(function()
 			shown = ui.window:GetState() ~= false
@@ -43411,14 +43576,14 @@ spawnThread(function()
 end)
 
 spawnThread(function()
-	while hub.alive do
+	while hub.kai.waitRunning() do
 		pcall(hub.targetTick)
 		task.wait(1)
 	end
 end)
 
 spawnThread(function()
-	while hub.alive do
+	while hub.kai.waitRunning() do
 		local live = false
 		if hub.finishedAt then
 			live = false
@@ -43464,7 +43629,7 @@ pcall(function()
 end)
 
 spawnThread(function()
-	while hub.alive do
+	while hub.kai.waitRunning() do
 		local ok, waitTime = pcall(hub.walk.tick)
 		if ui.walkLabel and hub.walk.shown ~= hub.walk.state then
 			hub.walk.shown = hub.walk.state
@@ -43483,7 +43648,7 @@ spawnThread(function()
 end)
 
 spawnThread(function()
-	while hub.alive do
+	while hub.kai.waitRunning() do
 		local ok, waitTime = pcall(summonTick)
 		pcall(refreshSummonStatus)
 		task.wait((ok and tonumber(waitTime)) or 2)
@@ -43491,21 +43656,21 @@ spawnThread(function()
 end)
 
 spawnThread(function()
-	while hub.alive and hub.kai.on do
+	while hub.kai.waitRunning() and hub.kai.on do
 		pcall(hub.kai.matchTick)
 		task.wait(2)
 	end
 end)
 
 spawnThread(function()
-	while hub.alive do
+	while hub.kai.waitRunning() do
 		task.wait(1)
 		pcall(refreshSummonStatus)
 	end
 end)
 
 spawnThread(function()
-	while hub.alive do
+	while hub.kai.waitRunning() do
 		task.wait(10)
 		if not hub.rec then
 			pcall(syncMacroFiles, false)
@@ -43588,7 +43753,7 @@ do
 	end)
 	spawnThread(function()
 		local nextInvite = 0
-		while hub.alive do
+		while hub.kai.waitRunning() do
 			pcall(hub.party.acceptTick)
 			if os.clock() >= nextInvite then
 				nextInvite = os.clock() + 0.5
